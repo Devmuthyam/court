@@ -20,15 +20,6 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual Environments
-.env
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
 # IDEs
 .idea/
 .vscode/
@@ -38,20 +29,3 @@ venv.bak/
 # MacOS
 .DS_Store
 
-# Project Specific
-# Ignore large model weights to avoid bloating repo
-models/weights/*.pth
-models/weights/*.engine
-models/weights/*.pt
-models/weights/*.onnx
-
-# Ignore raw datasets
-dataset_raw/
-dataset_raw/images/
-dataset_raw/labels/
-
-# DeepStream generated artifacts (optional, but good practice)
-*.trt
-
-# Pytest
-.pytest_cache/

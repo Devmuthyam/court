@@ -1,1 +1,2 @@
 # Config Infer Primary
+model-engine-file=../../models/weights/tracknet.engine
