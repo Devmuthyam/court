@@ -1,2 +1,23 @@
-# Config Infer Primary
+[property]
+gpu-id=0
+net-scale-factor=0.003921569
 model-engine-file=../../models/weights/tracknet.engine
+onnx-file=../../models/weights/tracknet.onnx
+batch-size=1
+network-mode=2
+num-detected-classes=1
+interval=0
+gie-unique-id=1
+output-blob-names=output
+process-mode=1
+network-type=100
+model-color-format=0
+
+# --- CRITICAL SECTION ---
+# This tells DeepStream to send the Heatmap to Python
+output-tensor-meta=1
+# Disable clustering so we get raw data
+cluster-mode=0
+
+[class-attrs-all]
+threshold=0.5

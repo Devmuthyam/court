@@ -11,17 +11,17 @@ from models.tracknet import TrackNetV2
 
 # --- Configuration ---
 ONNX_PATH = 'models/weights/tracknet.onnx'
-INPUT_SHAPE = (1, 9, 288, 512)
+# CHANGED: Input shape is now 3 channels (1 frame) instead of 9 (3 frames)
+INPUT_SHAPE = (1, 3, 288, 512)
 
 def export_heavy():
     print(f"--- Diagnostic Info ---")
-    print(f"PyTorch Version: {torch.__version__}")
-    print(f"Numpy Version: {np.__version__}")
-    print(f"Targeting Opset: 12 (Compromise candidate)")
+    print(f"Targeting Opset: 12 (Single-Frame Mode)")
     
     # 1. Initialize Model
-    print("[1/3] Initializing TrackNetV2...")
-    model = TrackNetV2(input_channels=9, out_channels=1)
+    # CHANGED: input_channels=3
+    print("[1/3] Initializing TrackNetV2 (3-Channel Mode)...")
+    model = TrackNetV2(input_channels=3, out_channels=1)
     model.eval()
     
     # 2. Dummy Input
@@ -38,7 +38,7 @@ def export_heavy():
             dummy_input, 
             ONNX_PATH,
             export_params=True,
-            opset_version=12,          # CHANGED: 11 -> 12 to fix Int64 crash
+            opset_version=12,
             do_constant_folding=True,
             input_names=['input'],
             output_names=['output'],

@@ -26,7 +26,7 @@ cudadec-memtype=0
 enable=1
 # Type 2 = EGL Window (Pop-up GUI on screen)
 type=2
-sync=1
+sync=0
 gpu-id=0
 nvbuf-memory-type=0
 
