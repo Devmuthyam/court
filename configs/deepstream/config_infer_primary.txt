@@ -4,7 +4,6 @@ net-scale-factor=0.003921569
 model-engine-file=../../models/weights/tracknet.engine
 onnx-file=../../models/weights/tracknet.onnx
 batch-size=1
-# 0 = FP32 (Stable), 1 = INT8, 2 = FP16
 network-mode=0
 num-detected-classes=1
 interval=0
@@ -15,8 +14,11 @@ network-type=100
 model-color-format=0
 output-tensor-meta=1
 cluster-mode=0
-maintain-aspect-ratio=1
-symmetric-padding=1
+
+# --- CHANGE IS HERE ---
+# 0 = Stretch to fit (Good for Vertical -> Horizontal adaptation)
+maintain-aspect-ratio=0
+# symmetric-padding=0
 
 [class-attrs-all]
 threshold=0.5

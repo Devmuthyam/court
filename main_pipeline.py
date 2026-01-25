@@ -3,28 +3,45 @@ import time
 import numpy as np
 import ctypes
 import gi
+import os
+import cv2
+
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst, GLib
 import pyds
 
 # --- CONFIGURATION ---
-VIDEO_FILE = "input_rally.mp4"
-CONFIG_FILE = "configs/deepstream/config_infer_primary.txt"
+VIDEO_PATH = os.path.abspath("input_rally.mp4")
+CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
 
-# Dimensions
-NETWORK_WIDTH = 512
-NETWORK_HEIGHT = 288
-INPUT_WIDTH = 1280
-INPUT_HEIGHT = 720
+# --- AUTO-DETECT RESOLUTION ---
+cap = cv2.VideoCapture(VIDEO_PATH)
+if not cap.isOpened():
+    sys.exit(f"CRITICAL ERROR: Could not open {VIDEO_PATH}")
+ORIG_WIDTH = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+ORIG_HEIGHT = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+cap.release()
 
-# Logic Filters
-MIN_CONFIDENCE = 0.5  # Ignore weak detections
-# If the ball jumps more than this many pixels in 1 frame, ignore it (Noise)
-MAX_JUMP_DISTANCE = 300 
+# ROTATION CONFIG
+# We rotate for AI, but we need to know HOW to un-rotate for drawing
+if ORIG_HEIGHT > ORIG_WIDTH:
+    # Vertical Video
+    MUXER_WIDTH = ORIG_HEIGHT  # 3840
+    MUXER_HEIGHT = ORIG_WIDTH  # 2160
+    ROTATE_METHOD = 1 # 90 CCW for AI
+    IS_VERTICAL = True
+else:
+    # Standard Video
+    MUXER_WIDTH = ORIG_WIDTH
+    MUXER_HEIGHT = ORIG_HEIGHT
+    ROTATE_METHOD = 0
+    IS_VERTICAL = False
 
-# Global State for Tracking
-last_x = -1
-last_y = -1
+# --- ROI (Vertical Coords) ---
+ROI_LEFT = 533
+ROI_TOP = 501
+ROI_WIDTH = 1328
+ROI_HEIGHT = 2960
 
 def bus_call(bus, message, loop):
     t = message.type
@@ -43,9 +60,7 @@ def cb_demuxer_newpad(demux, pad, h264parse):
         if not sinkpad.is_linked():
             pad.link(sinkpad)
 
-def tiler_sink_pad_buffer_probe(pad, info, u_data):
-    global last_x, last_y
-    
+def osd_sink_pad_buffer_probe(pad, info, u_data):
     gst_buffer = info.get_buffer()
     if not gst_buffer:
         return Gst.PadProbeReturn.OK
@@ -59,54 +74,61 @@ def tiler_sink_pad_buffer_probe(pad, info, u_data):
         except StopIteration:
             break
 
-        l_user = frame_meta.frame_user_meta_list
-        while l_user is not None:
+        display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
+        display_meta.num_circles = 0 
+        display_meta.num_rects = 0
+
+        # DRAW ROI (Yellow Box) - We draw this in the AI's coordinate system
+        # Because the OSD is happening AFTER rotation (on the landscape frame)
+        # We need to draw "Sideways" so it looks right on the sideways video
+        
+        # NOTE: If the video is landscape on screen, we draw landscape boxes.
+        
+        l_obj = frame_meta.obj_meta_list
+        while l_obj is not None:
             try:
-                user_meta = pyds.NvDsUserMeta.cast(l_user.data)
+                obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
             except StopIteration:
                 break
             
-            if user_meta.base_meta.meta_type == pyds.NvDsMetaType.NVDSINFER_TENSOR_OUTPUT_META:
-                try:
-                    tensor_meta = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
-                except StopIteration:
-                    break
+            # Draw Logic
+            # Class 0 = Person (COCO standard)
+            # Class 32 = Sports Ball (COCO standard)
+            
+            if obj_meta.class_id == 0:
+                # PERSON: Draw Blue Box (Use the rect_params that already exist)
+                obj_meta.rect_params.border_color.set(0.0, 0.0, 1.0, 1.0) # Blue
+                obj_meta.rect_params.border_width = 4
+                obj_meta.text_params.display_text = "Player"
                 
-                # Extract Heatmap
-                layer = pyds.get_nvds_LayerInfo(tensor_meta, 0)
-                ptr = ctypes.cast(pyds.get_ptr(layer.buffer), ctypes.POINTER(ctypes.c_float))
-                heatmap_flat = np.ctypeslib.as_array(ptr, shape=(NETWORK_HEIGHT * NETWORK_WIDTH,))
+            elif obj_meta.class_id == 32:
+                # BALL: Draw Red Circle
+                # We hide the default box and draw a circle instead
+                obj_meta.rect_params.border_width = 0 # Hide box
+                obj_meta.text_params.display_text = "" # Hide text
                 
-                # Find Max Confidence
-                max_loc = np.argmax(heatmap_flat)
-                max_val = heatmap_flat[max_loc]
+                # Center of the box
+                c_x = int(obj_meta.rect_params.left + (obj_meta.rect_params.width / 2))
+                c_y = int(obj_meta.rect_params.top + (obj_meta.rect_params.height / 2))
                 
-                if max_val > MIN_CONFIDENCE:
-                    # Convert to Real Coordinates
-                    y_net, x_net = np.unravel_index(max_loc, (NETWORK_HEIGHT, NETWORK_WIDTH))
-                    x_real = int(x_net * (INPUT_WIDTH / NETWORK_WIDTH))
-                    y_real = int(y_net * (INPUT_HEIGHT / NETWORK_HEIGHT))
-                    
-                    # Logic Filtering (Remove Teleporting Noise)
-                    valid = True
-                    if last_x != -1:
-                        dist = np.sqrt((x_real - last_x)**2 + (y_real - last_y)**2)
-                        if dist > MAX_JUMP_DISTANCE:
-                            valid = False
-                    
-                    if valid:
-                        print(f"BALL DETECTED: Frame {frame_meta.frame_num} @ ({x_real}, {y_real}) Conf: {max_val:.2f}")
-                        last_x = x_real
-                        last_y = y_real
-                    else:
-                        # Optional: Print ignored noise
-                        # print(f"Ignored Noise: Frame {frame_meta.frame_num} (Jumped {dist:.0f}px)")
-                        pass
+                # Check Bounds (Logic is tricky on rotated frame, let's skip strict ROI for a moment to just SEE detection)
+                
+                circle_params = display_meta.circle_params[display_meta.num_circles]
+                circle_params.xc = c_x
+                circle_params.yc = c_y
+                circle_params.radius = 15
+                circle_params.circle_color.set(1.0, 0.0, 0.0, 1.0) # Red
+                circle_params.has_bg_color = 0
+                display_meta.num_circles += 1
+                
+                print(f"BALL FOUND at {c_x},{c_y}")
 
             try:
-                l_user = l_user.next
+                l_obj = l_obj.next
             except StopIteration:
                 break
+        
+        pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
         try:
             l_frame = l_frame.next
         except StopIteration:
@@ -119,49 +141,77 @@ def main():
     pipeline = Gst.Pipeline()
 
     source = Gst.ElementFactory.make("filesrc", "file-source")
-    source.set_property('location', VIDEO_FILE)
+    source.set_property('location', VIDEO_PATH)
     demux = Gst.ElementFactory.make("qtdemux", "qt-demux")
     parser = Gst.ElementFactory.make("h264parse", "h264-parser")
     decoder = Gst.ElementFactory.make("nvv4l2decoder", "nvv4l2-decoder")
+    
+    # 1. Rotator (Rotates 90 CCW so 4K Vertical becomes 4K Landscape for AI)
+    rotator = Gst.ElementFactory.make("nvvideoconvert", "rotator")
+    rotator.set_property("flip-method", ROTATE_METHOD)
+
+    # 2. Muxer (Must match the Rotated dimensions)
     streammux = Gst.ElementFactory.make("nvstreammux", "Stream-muxer")
-    streammux.set_property('width', 1280)
-    streammux.set_property('height', 720)
+    streammux.set_property('width', MUXER_WIDTH)
+    streammux.set_property('height', MUXER_HEIGHT)
     streammux.set_property('batch-size', 1)
-    streammux.set_property('batched-push-timeout', 4000000) 
+    
+    # 3. AI (YOLO)
     pgie = Gst.ElementFactory.make("nvinfer", "primary-inference")
     pgie.set_property('config-file-path', CONFIG_FILE)
-    nvvidconv = Gst.ElementFactory.make("nvvideoconvert", "convertor")
-    sink = Gst.ElementFactory.make("fakesink", "fakesink")
-    sink.set_property('sync', 0) 
+    
+    # 4. OSD (Draws on the Rotated Frame)
+    nvvidconv1 = Gst.ElementFactory.make("nvvideoconvert", "conv1")
+    nvosd = Gst.ElementFactory.make("nvdsosd", "onscreendisplay")
+    
+    # 5. Display Resizer (Fits to screen)
+    nvvidconv2 = Gst.ElementFactory.make("nvvideoconvert", "conv2")
+    caps_filter = Gst.ElementFactory.make("capsfilter", "capsfilter")
+    # We display it SIDEWAYS (Landscape) because it's easier than rotating back and causing lag
+    caps = Gst.Caps.from_string("video/x-raw(memory:NVMM), width=1280, height=720") 
+    caps_filter.set_property("caps", caps)
+    
+    sink = Gst.ElementFactory.make("nveglglessink", "nvvideo-renderer")
+    sink.set_property('sync', 1)
 
-    if not all([source, demux, parser, decoder, streammux, pgie, nvvidconv, sink]):
+    if not all([source, demux, parser, decoder, rotator, streammux, pgie, nvvidconv1, nvosd, nvvidconv2, caps_filter, sink]):
         sys.exit(1)
             
     pipeline.add(source)
     pipeline.add(demux)
     pipeline.add(parser)
     pipeline.add(decoder)
+    pipeline.add(rotator)
     pipeline.add(streammux)
     pipeline.add(pgie)
-    pipeline.add(nvvidconv)
+    pipeline.add(nvvidconv1)
+    pipeline.add(nvosd)
+    pipeline.add(nvvidconv2)
+    pipeline.add(caps_filter)
     pipeline.add(sink)
 
     source.link(demux)
     parser.link(decoder)
-    decoder.get_static_pad("src").link(streammux.get_request_pad("sink_0"))
+    decoder.get_static_pad("src").link(rotator.get_static_pad("sink"))
+    rotator.get_static_pad("src").link(streammux.get_request_pad("sink_0"))
     streammux.link(pgie)
-    pgie.link(nvvidconv)
-    nvvidconv.link(sink)
+    pgie.link(nvvidconv1)
+    nvvidconv1.link(nvosd)
+    nvosd.link(nvvidconv2)
+    nvvidconv2.link(caps_filter)
+    caps_filter.link(sink)
+    
     demux.connect("pad-added", cb_demuxer_newpad, parser)
 
-    pgie.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, tiler_sink_pad_buffer_probe, 0)
+    osd_sink_pad = nvosd.get_static_pad("sink")
+    osd_sink_pad.add_probe(Gst.PadProbeType.BUFFER, osd_sink_pad_buffer_probe, 0)
 
     loop = GLib.MainLoop()
     bus = pipeline.get_bus()
     bus.add_signal_watch()
     bus.connect("message", bus_call, loop)
 
-    print("Starting Final Pipeline...")
+    print(f"Starting Visual Debug Pipeline...")
     pipeline.set_state(Gst.State.PLAYING)
     try:
         loop.run()
