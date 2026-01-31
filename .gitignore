@@ -55,3 +55,5 @@ dataset_raw/labels/
 
 # Pytest
 .pytest_cache/
+*.mp4
+*.mkv
