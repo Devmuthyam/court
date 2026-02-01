@@ -16,7 +16,7 @@ OUTPUT_PATH = "final_output.mkv" # <--- MKV is safer than MP4
 CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
 
 # --- DIMENSIONS ---
-CAM_CROP_WIDTH = 960 
+CAM_CROP_WIDTH = 1280 
 CAM_CROP_HEIGHT = 800
 DISPLAY_WIDTH = 1280
 DISPLAY_HEIGHT = 800
@@ -103,12 +103,14 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         
         if detected_coords:
             tracker.update(detected_coords[0], detected_coords[1])
+            print(f"Tracking UPDATE: {detected_coords}")
         else:
             tracker.miss()
 
         smooth_x, smooth_y = tracker.predict()
 
         if tracker.found:
+            print(f"Drawing Prediction: {smooth_x}, {smooth_y}")
             display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
             display_meta.num_rects = 1
             rect = display_meta.rect_params[0]
@@ -146,6 +148,14 @@ def main():
     demux = Gst.ElementFactory.make("qtdemux", "qt-demux")
     parser = Gst.ElementFactory.make("h264parse", "h264-parser")
     decoder = Gst.ElementFactory.make("nvv4l2decoder", "nvv4l2-decoder")
+    
+    # --- PRE-SCALER (Fix for 1920x800 Anamorphic -> 2560x800) ---
+    scaler = Gst.ElementFactory.make("nvvideoconvert", "pre-scaler")
+    scaler_caps = Gst.ElementFactory.make("capsfilter", "scaler-caps")
+    caps = Gst.Caps.from_string("video/x-raw(memory:NVMM), width=2560, height=800")
+    scaler_caps.set_property("caps", caps)
+    # -------------------------------------------------------------
+    
     tee = Gst.ElementFactory.make("tee", "splitter")
     
     queue1 = Gst.ElementFactory.make("queue", "queue1")
@@ -173,28 +183,28 @@ def main():
     nvvidconv = Gst.ElementFactory.make("nvvideoconvert", "convertor")
     nvosd = Gst.ElementFactory.make("nvdsosd", "onscreendisplay")
     
-    # --- RECORDING CHAIN ---
+    # --- RECORDING CHAIN (MJPEG SAFE MODE) ---
+    # Using MJPEG because nvv4l2h264enc is missing and x264enc crashes on copy.
     transform = Gst.ElementFactory.make("nvvideoconvert", "transform")
-    capfilt = Gst.ElementFactory.make("capsfilter", "enc_caps")
-    caps = Gst.Caps.from_string("video/x-raw, format=I420")
-    capfilt.set_property("caps", caps)
     
-    encoder = Gst.ElementFactory.make("x264enc", "encoder")
-    encoder.set_property("bitrate", 4000) 
-    encoder.set_property("speed-preset", 1) # Ultrafast for Orin Nano CPU
+    # nvjpegenc expects NVMM memory
+    encoder = Gst.ElementFactory.make("nvjpegenc", "jpeg-encoder")
     
-    # MKV Container (Resilient to crashes)
-    container = Gst.ElementFactory.make("matroskamux", "muxer")
+    # AVI Container for MJPEG
+    container = Gst.ElementFactory.make("avimux", "muxer")
+    
     filesink = Gst.ElementFactory.make("filesink", "filesink")
-    filesink.set_property("location", OUTPUT_PATH)
+    filesink.set_property("location", "final_output.avi")
 
-    if not all([source, demux, parser, decoder, tee, queue1, crop1, queue2, crop2, streammux, pgie, tiler, nvvidconv, nvosd, transform, capfilt, encoder, container, filesink]):
+    if not all([source, demux, parser, decoder, scaler, scaler_caps, tee, queue1, crop1, queue2, crop2, streammux, pgie, tiler, nvvidconv, nvosd, transform, encoder, container, filesink]):
         sys.exit("Error: Elements missing")
 
     pipeline.add(source)
     pipeline.add(demux)
     pipeline.add(parser)
     pipeline.add(decoder)
+    pipeline.add(scaler)
+    pipeline.add(scaler_caps)
     pipeline.add(tee)
     pipeline.add(queue1)
     pipeline.add(crop1)
@@ -206,14 +216,15 @@ def main():
     pipeline.add(nvvidconv)
     pipeline.add(nvosd)
     pipeline.add(transform)
-    pipeline.add(capfilt)
     pipeline.add(encoder)
     pipeline.add(container)
     pipeline.add(filesink)
 
     source.link(demux)
     parser.link(decoder)
-    decoder.link(tee)
+    decoder.link(scaler)
+    scaler.link(scaler_caps)
+    scaler_caps.link(tee)
     demux.connect("pad-added", lambda d, p, r: p.link(r.get_static_pad("sink")) if p.get_name().startswith("video") else None, parser)
 
     tee.get_request_pad("src_%u").link(queue1.get_static_pad("sink"))
@@ -230,8 +241,7 @@ def main():
     nvvidconv.link(nvosd)
     
     nvosd.link(transform)
-    transform.link(capfilt)
-    capfilt.link(encoder)
+    transform.link(encoder)
     encoder.link(container)
     container.link(filesink)
     
@@ -246,7 +256,7 @@ def main():
     # Catch Ctrl+C to save correctly
     signal.signal(signal.SIGINT, sigint_handler)
 
-    print(f"Recording to {OUTPUT_PATH} (Safe Mode)...")
+    print(f"Recording to final_output.avi (MJPEG Mode)...")
     print("If it crashes, check if the file plays anyway.")
     pipeline.set_state(Gst.State.PLAYING)
     try:

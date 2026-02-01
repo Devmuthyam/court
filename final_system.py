@@ -4,59 +4,58 @@ import numpy as np
 import gi
 import os
 import cv2
+import signal
 
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst, GLib
 import pyds
 
 # --- CONFIGURATION ---
-# UPDATE THIS PATH if needed
 VIDEO_PATH = "/home/chetan/Desktop/court/dual-cam.mp4"
 CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
+CONFIDENCE_THRESHOLD = 0.25  # Balanced sensitivity for both sides
 
-# --- GLOBAL COORDINATE SYSTEM (METERS) ---
-# X = Distance from Net (Negative = Left Court, Positive = Right Court)
-# Y = Distance from Center Line
-# Pickleball Half Length = 6.7m. Width = 3.05m (half width).
+# --- DIMENSIONS (NATIVE - NO STRETCH) ---
+CAM_CROP_WIDTH = 960 
+CAM_CROP_HEIGHT = 800
+DISPLAY_WIDTH = 960
+DISPLAY_HEIGHT = 800
+TILED_WIDTH = 1920
+TILED_HEIGHT = 800
 
-# LEFT CAMERA MAPPING (Negative X)
-LEFT_REAL_WORLD = np.float32([
-    [-2.13, 0.00],  # Kitchen Center
-    [-6.70, 0.00],  # Baseline Center
-    [-2.13, 3.05],  # Kitchen Sideline
-    [-6.70, 3.05]   # Baseline Sideline
-])
+# --- KALMAN FILTER (FINAL TUNING) ---
+class BallTracker:
+    def __init__(self):
+        self.kf = cv2.KalmanFilter(4, 2)
+        self.kf.measurementMatrix = np.array([[1,0,0,0],[0,1,0,0]], np.float32)
+        self.kf.transitionMatrix = np.array([[1,0,1,0],[0,1,0,1],[0,0,1,0],[0,0,0,1]], np.float32)
+        
+        # Balanced for smooth tracking but fast reaction
+        self.kf.processNoiseCov = np.eye(4, dtype=np.float32) * 0.1
+        self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * 0.01
+        
+        self.last_seen = 0
+        self.found = False
+        self.predicted_x = 0
+        self.predicted_y = 0
 
-LEFT_PIXELS = np.float32([
-    [1002, 324], # Kitchen Center
-    [583, 369],  # Baseline Center
-    [879, 476],  # Kitchen Sideline
-    [385, 476]   # Baseline Sideline
-])
+    def predict(self):
+        pred = self.kf.predict()
+        self.predicted_x = float(pred[0])
+        self.predicted_y = float(pred[1])
+        return self.predicted_x, self.predicted_y
 
-# RIGHT CAMERA MAPPING (Positive X)
-RIGHT_REAL_WORLD = np.float32([
-    [2.13, 0.00],  # Kitchen Center
-    [6.70, 0.00],  # Baseline Center
-    [2.13, 3.05],  # Kitchen Sideline
-    [6.70, 3.05]   # Baseline Sideline
-])
+    def update(self, x, y):
+        self.kf.correct(np.array([[np.float32(x)], [np.float32(y)]]))
+        self.found = True
+        self.last_seen = 0
 
-RIGHT_PIXELS = np.float32([
-    [1708 - 1280, 409], # Kitchen Center
-    [2115 - 1280, 384], # Baseline Center
-    [1827 - 1280, 551], # Kitchen Sideline
-    [2345 - 1280, 478]  # Baseline Sideline
-])
+    def miss(self):
+        self.last_seen += 1
+        if self.last_seen > 10: # Lost for >10 frames? Reset.
+            self.found = False
 
-# Generate Matrices
-H_LEFT, _ = cv2.findHomography(LEFT_PIXELS, LEFT_REAL_WORLD)
-H_RIGHT, _ = cv2.findHomography(RIGHT_PIXELS, RIGHT_REAL_WORLD)
-
-# --- MINIMAP CONFIG ---
-MAP_X = 1030   # Screen X position of map center
-MAP_Y = 150    # Screen Y position of map center
-MAP_SCALE = 20 # Pixels per meter
+tracker = BallTracker()
 
 def bus_call(bus, message, loop):
     t = message.type
@@ -68,47 +67,6 @@ def bus_call(bus, message, loop):
         sys.stderr.write("Error: %s: %s\n" % (err, debug))
         loop.quit()
     return True
-
-def get_real_world_coords(x, y, matrix):
-    vec = np.array([x, y, 1]).reshape(3, 1)
-    dst = np.dot(matrix, vec)
-    if dst[2] != 0:
-        return float(dst[0] / dst[2]), float(dst[1] / dst[2])
-    return 0.0, 0.0
-
-def draw_minimap_background(display_meta):
-    # Helper to draw lines
-    def add_line(x1, y1, x2, y2):
-        l = display_meta.line_params[display_meta.num_lines]
-        l.x1, l.y1, l.x2, l.y2 = int(x1), int(y1), int(x2), int(y2)
-        l.line_width = 2
-        l.line_color.set(1.0, 1.0, 1.0, 1.0) # White
-        display_meta.num_lines += 1
-
-    # Bounds in Meters
-    left_base = -6.7 * MAP_SCALE
-    right_base = 6.7 * MAP_SCALE
-    top_side = -3.05 * MAP_SCALE
-    bot_side = 3.05 * MAP_SCALE
-    
-    # 1. Outer Box
-    add_line(MAP_X + left_base, MAP_Y + top_side, MAP_X + right_base, MAP_Y + top_side) # Top Edge
-    add_line(MAP_X + left_base, MAP_Y + bot_side, MAP_X + right_base, MAP_Y + bot_side) # Bot Edge
-    add_line(MAP_X + left_base, MAP_Y + top_side, MAP_X + left_base, MAP_Y + bot_side)  # Left Edge
-    add_line(MAP_X + right_base, MAP_Y + top_side, MAP_X + right_base, MAP_Y + bot_side)# Right Edge
-    
-    # 2. Net (Center)
-    add_line(MAP_X, MAP_Y + top_side, MAP_X, MAP_Y + bot_side)
-    
-    # 3. Kitchen Lines (+- 2.13m)
-    k_left = -2.13 * MAP_SCALE
-    k_right = 2.13 * MAP_SCALE
-    add_line(MAP_X + k_left, MAP_Y + top_side, MAP_X + k_left, MAP_Y + bot_side)
-    add_line(MAP_X + k_right, MAP_Y + top_side, MAP_X + k_right, MAP_Y + bot_side)
-
-    # 4. Center Line
-    add_line(MAP_X + left_base, MAP_Y, MAP_X + k_left, MAP_Y)
-    add_line(MAP_X + k_right, MAP_Y, MAP_X + right_base, MAP_Y)
 
 def osd_sink_pad_buffer_probe(pad, info, u_data):
     gst_buffer = info.get_buffer()
@@ -124,14 +82,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         except StopIteration:
             break
 
-        display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
-        display_meta.num_lines = 0
-        display_meta.num_circles = 0
-        display_meta.num_labels = 0
-        
-        # Draw the Static Minimap
-        draw_minimap_background(display_meta)
-
+        detected_coords = None
         l_obj = frame_meta.obj_meta_list
         while l_obj is not None:
             try:
@@ -139,60 +90,54 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration:
                 break
             
-            # --- FILTERING LOGIC ---
-            if obj_meta.class_id != 32: 
-                # If NOT a ball, hide it completely
+            # --- CLEAN LOGIC ---
+            if obj_meta.class_id == 32: # Ball
+                if obj_meta.confidence > CONFIDENCE_THRESHOLD:
+                    # Valid Detection
+                    c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
+                    c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
+                    detected_coords = (c_x, c_y)
+                
+                # Hide Raw Box (We only want the smooth blue one)
                 obj_meta.rect_params.border_width = 0
                 obj_meta.text_params.display_text = ""
             else:
-                # --- BALL LOGIC ---
-                c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
-                c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
-                
-                real_x, real_y = 0.0, 0.0
-                
-                # Determine Side based on Pixel Position
-                if c_x < 1280:
-                    # LEFT CAMERA
-                    real_x, real_y = get_real_world_coords(c_x, c_y, H_LEFT)
-                else:
-                    # RIGHT CAMERA
-                    real_x, real_y = get_real_world_coords(c_x - 1280, c_y, H_RIGHT)
-
-                # Visuals: Small Dot on Video
+                # Hide everything else
                 obj_meta.rect_params.border_width = 0
-                obj_meta.rect_params.has_bg_color = 1
-                if real_x < 0:
-                    obj_meta.rect_params.bg_color.set(0.0, 0.0, 1.0, 1.0) # Blue (Left)
-                else:
-                    obj_meta.rect_params.bg_color.set(1.0, 0.0, 0.0, 1.0) # Red (Right)
-
-                # Text Label
-                obj_meta.text_params.display_text = f"{real_x:.2f}m"
-                obj_meta.text_params.set_bg_clr = 1
-                obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.6)
-
-                # --- MINIMAP DOT ---
-                mini_x = int(MAP_X + (real_x * MAP_SCALE))
-                mini_y = int(MAP_Y + (real_y * MAP_SCALE))
-                
-                c = display_meta.circle_params[display_meta.num_circles]
-                c.xc = mini_x
-                c.yc = mini_y
-                c.radius = 6
-                c.circle_color.set(0.0, 1.0, 0.0, 1.0) # Green Dot on Map
-                c.has_bg_color = 1
-                c.bg_color.set(0.0, 1.0, 0.0, 1.0)
-                display_meta.num_circles += 1
-
-                print(f"BALL: {real_x:.2f}, {real_y:.2f}")
+                obj_meta.text_params.display_text = ""
 
             try:
                 l_obj = l_obj.next
             except StopIteration:
                 break
         
-        pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
+        # Update Brain
+        if detected_coords:
+            tracker.update(detected_coords[0], detected_coords[1])
+        else:
+            tracker.miss()
+
+        smooth_x, smooth_y = tracker.predict()
+
+        # --- DRAW FINAL VISUALS ---
+        if tracker.found:
+            display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
+            display_meta.num_rects = 1
+            rect = display_meta.rect_params[0]
+            
+            # THE BLUE BOX
+            rect.left = smooth_x - 12
+            rect.top = smooth_y - 12
+            rect.width = 24
+            rect.height = 24
+            rect.border_width = 3
+            
+            # Bright Blue (Use 0,0,1 for pure blue, or lighter for visibility)
+            rect.border_color.set(0.0, 0.5, 1.0, 1.0) # Sky Blue
+            rect.has_bg_color = 0
+            
+            pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
+
         try:
             l_frame = l_frame.next
         except StopIteration:
@@ -211,28 +156,29 @@ def main():
     decoder = Gst.ElementFactory.make("nvv4l2decoder", "nvv4l2-decoder")
     tee = Gst.ElementFactory.make("tee", "splitter")
     
-    # Branches (GPU Crop)
     queue1 = Gst.ElementFactory.make("queue", "queue1")
     crop1 = Gst.ElementFactory.make("nvvideoconvert", "crop-left")
-    crop1.set_property("src-crop", "0:0:1280:800") 
+    crop1.set_property("src-crop", f"0:0:{CAM_CROP_WIDTH}:{CAM_CROP_HEIGHT}") 
     
     queue2 = Gst.ElementFactory.make("queue", "queue2")
     crop2 = Gst.ElementFactory.make("nvvideoconvert", "crop-right")
-    crop2.set_property("src-crop", "1280:0:1280:800")
+    crop2.set_property("src-crop", f"{CAM_CROP_WIDTH}:0:{CAM_CROP_WIDTH}:{CAM_CROP_HEIGHT}")
 
+    # NATIVE RESOLUTION MIXER
     streammux = Gst.ElementFactory.make("nvstreammux", "Stream-muxer")
-    streammux.set_property('width', 1280)
-    streammux.set_property('height', 800)
+    streammux.set_property('width', DISPLAY_WIDTH)
+    streammux.set_property('height', DISPLAY_HEIGHT)
     streammux.set_property('batch-size', 2) 
     
     pgie = Gst.ElementFactory.make("nvinfer", "primary-inference")
     pgie.set_property('config-file-path', CONFIG_FILE)
     
+    # NATIVE TILER (1920x800)
     tiler = Gst.ElementFactory.make("nvmultistreamtiler", "tiler")
     tiler.set_property("rows", 1)
     tiler.set_property("columns", 2)
-    tiler.set_property("width", 2560)
-    tiler.set_property("height", 800)
+    tiler.set_property("width", TILED_WIDTH)
+    tiler.set_property("height", TILED_HEIGHT)
     
     nvvidconv = Gst.ElementFactory.make("nvvideoconvert", "convertor")
     nvosd = Gst.ElementFactory.make("nvdsosd", "onscreendisplay")
@@ -285,7 +231,7 @@ def main():
     bus.add_signal_watch()
     bus.connect("message", bus_call, loop)
     
-    print("Starting FINAL SYSTEM: Global Coords + Minimap...")
+    print("Starting FINAL SYSTEM.")
     pipeline.set_state(Gst.State.PLAYING)
     try:
         loop.run()

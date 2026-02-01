@@ -57,3 +57,4 @@ dataset_raw/labels/
 .pytest_cache/
 *.mp4
 *.mkv
+*.avi
