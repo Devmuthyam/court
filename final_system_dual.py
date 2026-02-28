@@ -15,6 +15,9 @@ import pyds
 from court.homography import HomographyMapper
 from court.geometry import court_bounds, COURT_WIDTH_FT, COURT_LENGTH_FT
 
+# --- VIDEO PATHS ---
+LEFT_VIDEO_PATH = "/home/chetan/Desktop/court/left_cam_split.mp4"
+RIGHT_VIDEO_PATH = "/home/chetan/Desktop/court/right_cam_split.mp4"
 # --- CONFIGURATION ---
 CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
 CONFIDENCE_THRESHOLD = 0.25 
@@ -98,7 +101,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
             except StopIteration: break
             
-            if obj_meta.class_id == 32 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
+            if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
                 c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
                 c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
                 detected_coords = (c_x, c_y)
@@ -167,6 +170,28 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     rect.border_color.set(0.0, 1.0, 1.0, 1.0)  # Cyan = Right
                 pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
 
+        # Draw boundaries based on calibration points to verify mapping
+        display_meta_lines = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
+        display_meta_lines.num_lines = 8
+        line_idx = 0
+        
+        # Left (Green) and Right (Yellow)
+        for cam, color in [("left_camera", (0.0, 1.0, 0.0, 1.0)), ("right_camera", (1.0, 1.0, 0.0, 1.0))]:
+            src = calib_data[cam]["src"]
+            # Connect the corners: TL(0) to TR(1), TR(1) to BR(3), BR(3) to BL(2), BL(2) to TL(0)
+            edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
+            for p1_idx, p2_idx in edges:
+                lp = display_meta_lines.line_params[line_idx]
+                lp.x1 = int(src[p1_idx][0])
+                lp.y1 = int(src[p1_idx][1])
+                lp.x2 = int(src[p2_idx][0])
+                lp.y2 = int(src[p2_idx][1])
+                lp.line_width = 3
+                lp.line_color.set(*color)
+                line_idx += 1
+                
+        pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta_lines)
+
         try: l_frame = l_frame.next
         except StopIteration: break
             
@@ -210,15 +235,6 @@ def make_source_pipeline(index, filepath, pipeline, streammux):
 
 # --- PIPELINE MAIN ---
 def main():
-    parser = argparse.ArgumentParser(description="DeepStream Dual Camera Pipeline")
-    parser.add_argument("--left", required=True, help="Path to the left camera video file")
-    parser.add_argument("--right", required=True, help="Path to the right camera video file")
-    args = parser.parse_args()
-
-    # Ensure paths are absolute (GStreamer filesrc prefers absolute paths)
-    args.left = os.path.abspath(args.left)
-    args.right = os.path.abspath(args.right)
-
     Gst.init(None)
     pipeline = Gst.Pipeline()
 
@@ -229,8 +245,8 @@ def main():
     pipeline.add(streammux)
 
     # Build individual source pipelines for left and right
-    make_source_pipeline(0, args.left, pipeline, streammux)  # pad_index 0 = left
-    make_source_pipeline(1, args.right, pipeline, streammux) # pad_index 1 = right
+    make_source_pipeline(0, LEFT_VIDEO_PATH, pipeline, streammux)  # pad_index 0 = left
+    make_source_pipeline(1, RIGHT_VIDEO_PATH, pipeline, streammux) # pad_index 1 = right
 
     pgie = Gst.ElementFactory.make("nvinfer", "pgie")
     pgie.set_property('config-file-path', CONFIG_FILE)
