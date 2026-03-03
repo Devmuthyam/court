@@ -54,7 +54,7 @@ def init_calibration():
 
 init_calibration()
 
-# --- KALMAN FILTER ---
+# --- KALMAN FILTER & BOUNCE DETECTION ---
 class BallTracker:
     def __init__(self):
         self.kf = cv2.KalmanFilter(4, 2)
@@ -64,6 +64,12 @@ class BallTracker:
         self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * 0.01
         self.last_seen = 0
         self.found = False
+        
+        # Bounce logic
+        self.y_history = []
+        self.is_bouncing = False
+        self.last_status = ""
+        self.last_status_frames = 0
 
     def predict(self):
         pred = self.kf.predict()
@@ -73,15 +79,35 @@ class BallTracker:
         self.kf.correct(np.array([[np.float32(x)], [np.float32(y)]]))
         self.found = True
         self.last_seen = 0
+        
+        self.is_bouncing = False
+        self.y_history.append(y)
+        if len(self.y_history) > 4:
+            self.y_history.pop(0)
+
+        # Detect transition from falling (dy > 0) to rising (dy < 0)
+        if len(self.y_history) == 4:
+            dy1 = self.y_history[1] - self.y_history[0]
+            dy2 = self.y_history[2] - self.y_history[1]
+            dy3 = self.y_history[3] - self.y_history[2]
+            
+            if dy1 > 1.0 and dy2 > 1.0 and dy3 < -1.0:
+                self.is_bouncing = True
 
     def miss(self):
         self.last_seen += 1
-        if self.last_seen > 10: self.found = False
+        if self.last_seen > 10: 
+            self.found = False
+            self.y_history.clear()
 
 # One tracker per camera to avoid cross-camera position corruption
 trackers = {0: BallTracker(), 1: BallTracker()}
 
+frame_counter = 0
+total_detections = 0
+
 def osd_sink_pad_buffer_probe(pad, info, u_data):
+    global frame_counter, total_detections
     gst_buffer = info.get_buffer()
     if not gst_buffer: return Gst.PadProbeReturn.OK
 
@@ -93,8 +119,8 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             frame_meta = pyds.NvDsFrameMeta.cast(l_frame.data)
         except StopIteration: break
 
-        detected_coords = None
-        detected_cam_id = None
+        frame_counter += 1
+        best_obj_meta = None
         l_obj = frame_meta.obj_meta_list
         while l_obj is not None:
             try:
@@ -102,41 +128,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
             
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
-                c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
-                c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
-                detected_coords = (c_x, c_y)
-                
-                # --- LOGIC ENGINE: LINE CALLING ---
-                # Determine camera ID based on X coordinate in stitched frame (tiler merges them)
-                detected_cam_id = 0 if c_x < 960 else 1
-                
-                # Translate pixels to feet based on camera ID
-                feet_x, feet_y = mapper.pixel_to_court(detected_cam_id, (c_x, c_y))
-                
-                # Check boundaries
-                is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
-                status_text = "IN" if is_in else "OUT"
-                
-                # Print to terminal for real-time monitoring
-                print(f"Cam {detected_cam_id} | Pos: ({feet_x:.1f}ft, {feet_y:.1f}ft) | {status_text}")
-                
-                # --- SHOW BOUNDING BOX (color-coded by camera) ---
-                # Green for left (cam 0), Yellow for right (cam 1)
-                obj_meta.rect_params.border_width = 3
-                if detected_cam_id == 0:
-                    obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)  # Green = Left
-                else:
-                    obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)  # Yellow = Right
-                
-                # Show IN/OUT status text on the box
-                obj_meta.text_params.display_text = f"{status_text} ({feet_x:.1f},{feet_y:.1f}ft)"
-                obj_meta.text_params.x_offset = int(obj_meta.rect_params.left)
-                obj_meta.text_params.y_offset = max(0, int(obj_meta.rect_params.top) - 20)
-                obj_meta.text_params.font_params.font_name = "Serif"
-                obj_meta.text_params.font_params.font_size = 10
-                obj_meta.text_params.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
-                obj_meta.text_params.set_bg_clr = 1
-                obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.6)
+                best_obj_meta = obj_meta
             else:
                 # Hide non-ball YOLO detections
                 obj_meta.rect_params.border_width = 0
@@ -145,13 +137,61 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             try: l_obj = l_obj.next
             except StopIteration: break
         
-        # Update the correct per-camera Kalman tracker
-        if detected_coords and detected_cam_id is not None:
-            trackers[detected_cam_id].update(detected_coords[0], detected_coords[1])
+        if best_obj_meta is not None:
+            # PARALLAX FIX: Evaluate at the *bottom center* of the ball bounding box (contact point with ground)
+            c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
+            c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
+            
+            detected_cam_id = 0 if c_x < 960 else 1
+            tracker = trackers[detected_cam_id]
+            
+            # Update Tracker with new coords
+            tracker.update(c_x, c_y)
+            
+            total_detections += 1
+            
+            # Show Bounding Box
+            best_obj_meta.rect_params.border_width = 3
+            if detected_cam_id == 0:
+                best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
+            else:
+                best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
+                
+            # Log and calculate IN/OUT *ONLY* when the ball bounces
+            if tracker.is_bouncing:
+                feet_x, feet_y = mapper.pixel_to_court(detected_cam_id, (c_x, c_y))
+                is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
+                status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
+                
+                print(f"[BOUNCE Frame {frame_counter}] Cam {detected_cam_id} | Pos: ({feet_x:.1f}ft, {feet_y:.1f}ft) | {status_text}")
+                
+                tracker.last_status = status_text
+                tracker.last_status_frames = 30 # Display status for 30 frames
+                
+            # Render Text over the box
+            if tracker.last_status_frames > 0:
+                best_obj_meta.text_params.display_text = tracker.last_status
+                best_obj_meta.text_params.font_params.font_size = 12
+                best_obj_meta.text_params.set_bg_clr = 1
+                if "IN" in tracker.last_status:
+                    best_obj_meta.text_params.text_bg_clr.set(0.0, 0.8, 0.0, 0.7) # Green BG
+                else:
+                    best_obj_meta.text_params.text_bg_clr.set(0.8, 0.0, 0.0, 0.7) # Red BG
+                tracker.last_status_frames -= 1
+            else:
+                best_obj_meta.text_params.display_text = "Tracking..."
+                best_obj_meta.text_params.font_params.font_size = 8
+                best_obj_meta.text_params.set_bg_clr = 1
+                best_obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.5)
+                
+            best_obj_meta.text_params.x_offset = int(best_obj_meta.rect_params.left)
+            best_obj_meta.text_params.y_offset = max(0, int(best_obj_meta.rect_params.top) - 20)
+            best_obj_meta.text_params.font_params.font_name = "Serif"
+            best_obj_meta.text_params.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
+
         else:
             # Miss on both trackers if no detection this frame
-            for t in trackers.values():
-                t.miss()
+            for t in trackers.values(): t.miss()
 
         # Draw Kalman-smoothed circle overlay for each active tracker
         for cam_id, tracker in trackers.items():
@@ -191,6 +231,9 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 line_idx += 1
                 
         pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta_lines)
+
+        if frame_counter % 60 == 0:
+            print(f"Stats Update: Processed {frame_counter} frames. Handled {total_detections} ball detections.")
 
         try: l_frame = l_frame.next
         except StopIteration: break
@@ -235,6 +278,10 @@ def make_source_pipeline(index, filepath, pipeline, streammux):
 
 # --- PIPELINE MAIN ---
 def main():
+    parser_args = argparse.ArgumentParser(description='Pickleball Dual Camera Tracking')
+    parser_args.add_argument('--headless', action='store_true', help='Run without a display sink (for SSH environments)')
+    args = parser_args.parse_args()
+
     Gst.init(None)
     pipeline = Gst.Pipeline()
 
@@ -258,17 +305,26 @@ def main():
     tiler.set_property("height", TILED_HEIGHT)
     
     nvosd = Gst.ElementFactory.make("nvdsosd", "osd")
-    sink = Gst.ElementFactory.make("nveglglessink", "sink")
+    nvvidconv_out = Gst.ElementFactory.make("nvvideoconvert", "nvvidconv_out")
+    
+    if args.headless:
+        print("Running in HEADLESS mode (fakesink)")
+        sink = Gst.ElementFactory.make("fakesink", "sink")
+    else:
+        print("Running in DISPLAY mode (nveglglessink)")
+        sink = Gst.ElementFactory.make("nveglglessink", "sink")
+        
     sink.set_property('sync', 0)
 
     # Add downstream elements
-    for el in [pgie, tiler, nvosd, sink]:
+    for el in [pgie, tiler, nvosd, nvvidconv_out, sink]:
         pipeline.add(el)
 
     streammux.link(pgie)
     pgie.link(tiler)
     tiler.link(nvosd)
-    nvosd.link(sink)
+    nvosd.link(nvvidconv_out)
+    nvvidconv_out.link(sink)
     
     nvosd.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, osd_sink_pad_buffer_probe, 0)
 
@@ -280,6 +336,12 @@ def main():
     except KeyboardInterrupt:
         pass
     pipeline.set_state(Gst.State.NULL)
+    
+    print(f"--- SUMMARY ---")
+    print(f"Total Frames Processed: {frame_counter}")
+    print(f"Total Ball Detections: {total_detections}")
+    if frame_counter > 0:
+        print(f"Dual-Cam Detection Rate: {(total_detections/frame_counter)*100:.1f}%")
 
 if __name__ == '__main__':
     main()
