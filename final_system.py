@@ -1,3 +1,4 @@
+import argparse
 import sys
 import time
 import numpy as np
@@ -142,11 +143,16 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
 
 # --- PIPELINE MAIN ---
 def main():
+    parser_args = argparse.ArgumentParser(description='Pickleball Camera Tracking')
+    parser_args.add_argument('--headless', action='store_true', help='Run without a display sink')
+    parser_args.add_argument('--video', default=VIDEO_PATH, help='Path to video')
+    args = parser_args.parse_args()
+
     Gst.init(None)
     pipeline = Gst.Pipeline()
 
     source = Gst.ElementFactory.make("filesrc", "file-source")
-    source.set_property('location', VIDEO_PATH)
+    source.set_property('location', args.video)
     demux = Gst.ElementFactory.make("qtdemux", "qt-demux")
     parser = Gst.ElementFactory.make("h264parse", "h264-parser")
     decoder = Gst.ElementFactory.make("nvv4l2decoder", "nvv4l2-decoder")
@@ -172,7 +178,12 @@ def main():
     tiler.set_property("height", TILED_HEIGHT)
     
     nvosd = Gst.ElementFactory.make("nvdsosd", "osd")
-    sink = Gst.ElementFactory.make("nveglglessink", "sink")
+    if args.headless:
+        print("Running in HEADLESS mode (fakesink)")
+        sink = Gst.ElementFactory.make("fakesink", "sink")
+    else:
+        print("Running in DISPLAY mode (nveglglessink)")
+        sink = Gst.ElementFactory.make("nveglglessink", "sink")
     sink.set_property('sync', 0)
 
     # Add and Link Elements

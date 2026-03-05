@@ -35,11 +35,11 @@ mapper = HomographyMapper()
 # Point Order: Top-Left, Top-Right, Bottom-Left, Bottom-Right
 calib_data = {
     "left_camera": {
-        "src": [[427, 208], [763, 65], [48, 666], [427, 798]],
+        "src": [[417, 191], [895, 302], [98, 342], [619, 714]],
         "dst": [[0, 0], [0, 22], [20, 0], [20, 22]]
     },
     "right_camera": {
-        "src": [[1088, 5], [1454, 92], [1511, 686], [1859, 479]],
+        "src": [[1030, 107], [1534, 75], [1292, 588], [1847, 291]],
         "dst": [[0, 22], [0, 44], [20, 22], [20, 44]]
     }
 }
@@ -280,6 +280,8 @@ def make_source_pipeline(index, filepath, pipeline, streammux):
 def main():
     parser_args = argparse.ArgumentParser(description='Pickleball Dual Camera Tracking')
     parser_args.add_argument('--headless', action='store_true', help='Run without a display sink (for SSH environments)')
+    parser_args.add_argument('--left', default=LEFT_VIDEO_PATH, help='Path to left video')
+    parser_args.add_argument('--right', default=RIGHT_VIDEO_PATH, help='Path to right video')
     args = parser_args.parse_args()
 
     Gst.init(None)
@@ -292,8 +294,8 @@ def main():
     pipeline.add(streammux)
 
     # Build individual source pipelines for left and right
-    make_source_pipeline(0, LEFT_VIDEO_PATH, pipeline, streammux)  # pad_index 0 = left
-    make_source_pipeline(1, RIGHT_VIDEO_PATH, pipeline, streammux) # pad_index 1 = right
+    make_source_pipeline(0, args.left, pipeline, streammux)  # pad_index 0 = left
+    make_source_pipeline(1, args.right, pipeline, streammux) # pad_index 1 = right
 
     pgie = Gst.ElementFactory.make("nvinfer", "pgie")
     pgie.set_property('config-file-path', CONFIG_FILE)
