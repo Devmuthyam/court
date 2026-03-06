@@ -22,8 +22,14 @@ def extract_frames(video_path, output_dir, num_frames=100, prefix="cam"):
         
     print(f"Opening {video_path} ({total_frames} total frames)")
     
-    # Calculate the step size to get exactly num_frames evenly spaced
-    step = max(1, total_frames // num_frames)
+    # If num_frames is 0 or less, extract ALL frames
+    if num_frames <= 0:
+        step = 1
+        num_frames = total_frames
+        print(f"Extracting ALL {total_frames} frames...")
+    else:
+        # Calculate the step size to get exactly num_frames evenly spaced
+        step = max(1, total_frames // num_frames)
     
     frames_saved = 0
     current_frame = 0
@@ -48,8 +54,8 @@ def extract_frames(video_path, output_dir, num_frames=100, prefix="cam"):
         frames_saved += 1
         current_frame += step
         
-        # Print progress every 20 frames
-        if frames_saved % 20 == 0:
+        # Print progress less frequently for all frames
+        if frames_saved % 500 == 0:
             print(f"  Extracted {frames_saved}/{num_frames} frames...")
 
     cap.release()
@@ -57,21 +63,18 @@ def extract_frames(video_path, output_dir, num_frames=100, prefix="cam"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract frames from video files for Roboflow AI annotation.")
-    parser.add_argument("--left", type=str, default="left_cam_split.mp4", help="Path to left camera video")
-    parser.add_argument("--right", type=str, default="right_cam_split.mp4", help="Path to right camera video")
-    parser.add_argument("--outdir", type=str, default="training_frames", help="Directory to save extracted frames")
-    parser.add_argument("--frames", type=int, default=100, help="Number of frames to extract PER video")
+    # --- CONFIGURATION ---
+    VIDEO_PATH = "newfootage.mp4"    # Change this to your video file path
+    OUT_DIR = "training_frames"      # Directory to save the extracted frames
+    NUM_FRAMES = 0                   # Number of frames to extract (0 = Extract ALL frames)
+    # ---------------------
     
-    args = parser.parse_args()
+    print(f"--- Starting Frame Extraction for Roboflow (Frames to extract: {'ALL' if NUM_FRAMES <= 0 else NUM_FRAMES}) ---")
     
-    print(f"--- Starting Frame Extraction for Roboflow ({args.frames} frames per video) ---")
-    
-    extract_frames(args.left, args.outdir, num_frames=args.frames, prefix="left")
-    extract_frames(args.right, args.outdir, num_frames=args.frames, prefix="right")
+    extract_frames(VIDEO_PATH, OUT_DIR, num_frames=NUM_FRAMES, prefix="frame")
     
     print("\nExtraction complete! You can now zip the folder and upload to Roboflow:")
-    print(f"  zip -r frames.zip {args.outdir}")
+    print(f"  zip -r frames.zip {OUT_DIR}")
 
 if __name__ == "__main__":
     main()
