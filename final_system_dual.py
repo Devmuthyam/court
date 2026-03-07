@@ -6,6 +6,7 @@ import gi
 import os
 import cv2
 import json
+import signal
 
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst, GLib
@@ -142,7 +143,8 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
             c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
             
-            detected_cam_id = 0 if c_x < 960 else 1
+            # The 'source_id' maps to the pad_index of the streammux (0 = Left, 1 = Right)
+            detected_cam_id = frame_meta.source_id
             tracker = trackers[detected_cam_id]
             
             # Update Tracker with new coords
@@ -276,12 +278,26 @@ def make_source_pipeline(index, filepath, pipeline, streammux):
             
     demux.connect("pad-added", on_pad_added, parser)
 
+# --- GRACEFUL EXIT HANDLER ---
+def bus_call(bus, message, loop):
+    t = message.type
+    if t == Gst.MessageType.EOS:
+        sys.stdout.write("End of stream. Finishing file...\n")
+        loop.quit()
+    elif t == Gst.MessageType.ERROR:
+        err, debug = message.parse_error()
+        sys.stderr.write("Error: %s: %s\n" % (err, debug))
+        loop.quit()
+    return True
+
 # --- PIPELINE MAIN ---
 def main():
+    global pipeline
     parser_args = argparse.ArgumentParser(description='Pickleball Dual Camera Tracking')
     parser_args.add_argument('--headless', action='store_true', help='Run without a display sink (for SSH environments)')
     parser_args.add_argument('--left', default=LEFT_VIDEO_PATH, help='Path to left video')
     parser_args.add_argument('--right', default=RIGHT_VIDEO_PATH, help='Path to right video')
+    parser_args.add_argument('--out', default='', help='Path to output AVI file (e.g. output.avi) to record video')
     args = parser_args.parse_args()
 
     Gst.init(None)
@@ -309,33 +325,68 @@ def main():
     nvosd = Gst.ElementFactory.make("nvdsosd", "osd")
     nvvidconv_out = Gst.ElementFactory.make("nvvideoconvert", "nvvidconv_out")
     
-    if args.headless:
-        print("Running in HEADLESS mode (fakesink)")
-        sink = Gst.ElementFactory.make("fakesink", "sink")
-    else:
-        print("Running in DISPLAY mode (nveglglessink)")
-        sink = Gst.ElementFactory.make("nveglglessink", "sink")
+    if args.out:
+        print(f"Running in RECORD mode - saving to {args.out}")
         
-    sink.set_property('sync', 0)
+        encoder = Gst.ElementFactory.make("nvjpegenc", "jpeg-encoder")
+        parser = Gst.ElementFactory.make("jpegparse", "jpeg-parser")
+        container = Gst.ElementFactory.make("qtmux", "muxer_out")
+        sink = Gst.ElementFactory.make("filesink", "sink")
+        sink.set_property("location", args.out)
+        
+        if not encoder or not parser or not container or not sink:
+            sys.stderr.write("Failed to create recording elements. Make sure plugins are installed.\n")
+            sys.exit(1)
+            
+        for el in [pgie, tiler, nvosd, nvvidconv_out, encoder, parser, container, sink]:
+            pipeline.add(el)
+            
+        streammux.link(pgie)
+        pgie.link(tiler)
+        tiler.link(nvosd)
+        nvosd.link(nvvidconv_out)
+        nvvidconv_out.link(encoder)
+        encoder.link(parser)
+        parser.link(container)
+        container.link(sink)
+    else:
+        if args.headless:
+            print("Running in HEADLESS mode (fakesink)")
+            sink = Gst.ElementFactory.make("fakesink", "sink")
+        else:
+            print("Running in DISPLAY mode (nveglglessink)")
+            sink = Gst.ElementFactory.make("nveglglessink", "sink")
+            
+        sink.set_property('sync', 0)
 
-    # Add downstream elements
-    for el in [pgie, tiler, nvosd, nvvidconv_out, sink]:
-        pipeline.add(el)
+        for el in [pgie, tiler, nvosd, nvvidconv_out, sink]:
+            pipeline.add(el)
 
-    streammux.link(pgie)
-    pgie.link(tiler)
-    tiler.link(nvosd)
-    nvosd.link(nvvidconv_out)
-    nvvidconv_out.link(sink)
+        streammux.link(pgie)
+        pgie.link(tiler)
+        tiler.link(nvosd)
+        nvosd.link(nvvidconv_out)
+        nvvidconv_out.link(sink)
     
     nvosd.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, osd_sink_pad_buffer_probe, 0)
 
+    def sigint_handler(sig, frame):
+        print("\nCtrl+C pressed. Sending EOS to save video...")
+        pipeline.send_event(Gst.Event.new_eos())
+
+    signal.signal(signal.SIGINT, sigint_handler)
+
     loop = GLib.MainLoop()
+    bus = pipeline.get_bus()
+    bus.add_signal_watch()
+    bus.connect("message", bus_call, loop)
+
     pipeline.set_state(Gst.State.PLAYING)
     print("LOGIC ENGINE ACTIVE: Monitoring Pickleball Boundaries (Dual Video, 20x44ft)...")
     try:
         loop.run()
-    except KeyboardInterrupt:
+    except Exception as e:
+        print(e)
         pass
     pipeline.set_state(Gst.State.NULL)
     
