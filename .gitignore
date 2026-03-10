@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+!DeepStream-Yolo/nvdsinfer_custom_impl_Yolo/libnvdsinfer_custom_impl_Yolo.so
 .Python
 build/
 develop-eggs/
@@ -50,8 +51,11 @@ dataset_raw/
 dataset_raw/images/
 dataset_raw/labels/
 
-# DeepStream generated artifacts (optional, but good practice)
+# DeepStream generated artifacts
 *.trt
+*.engine
+*.onnx
+*.pt
 
 # Pytest
 .pytest_cache/

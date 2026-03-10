@@ -1,17 +1,8 @@
-# court/geometry.py
 
+# Pickleball Dimensions in Feet
 COURT_WIDTH_FT = 20.0
 COURT_LENGTH_FT = 44.0
-NET_Y = COURT_LENGTH_FT / 2.0
-KITCHEN_DEPTH = 7.0
 
-BALL_RADIUS_FT = 0.12  # ~2.9 cm radius ≈ 0.095 ft (use conservative tolerance)
-
-def court_bounds():
-    """Returns court bounding box."""
-    return {
-        "xmin": 0.0,
-        "xmax": COURT_WIDTH_FT,
-        "ymin": 0.0,
-        "ymax": COURT_LENGTH_FT,
-    }
+# Simple bounds check function (optional helper)
+def court_bounds(x, y):
+    return (0 <= x <= COURT_WIDTH_FT) and (0 <= y <= COURT_LENGTH_FT)
