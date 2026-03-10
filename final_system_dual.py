@@ -34,14 +34,23 @@ mapper = HomographyMapper()
 
 # Manual Calibration Data from your clicks
 # Point Order: Top-Left, Top-Right, Bottom-Left, Bottom-Right
+# Note: In court coordinates (0 to 20ft wide, 0 to 44ft long)
 calib_data = {
     "left_camera": {
         "src": [[74, 113], [576, 81], [337, 591], [885, 290]],
-        "dst": [[0, 0], [0, 22], [20, 0], [20, 22]]
+        # Left camera looks toward the net.
+        # TL = (0, 15) Kitchen Left, TR = (20, 15) Kitchen Right
+        # BL = (0, 0) Baseline Left, BR = (20, 0) Baseline Right
+        "dst": [[0, 15], [20, 15], [0, 0], [20, 0]]
     },
     "right_camera": {
         "src": [[1384, 194], [1850, 307], [1062, 345], [1579, 718]],
-        "dst": [[0, 22], [0, 44], [20, 22], [20, 44]]
+        # Right camera looks from the Sideline across the court towards the net.
+        # P0 (Top on image) = Far Sideline/Kitchen -> (20, 29)
+        # P1 (Right on image) = Far Sideline/Baseline -> (20, 44)
+        # P2 (Left on image) = Near Sideline/Kitchen -> (0, 29)
+        # P3 (Bottom on image) = Near Sideline/Baseline -> (0, 44)
+        "dst": [[20, 29], [20, 44], [0, 29], [0, 44]]
     }
 }
 
@@ -71,6 +80,7 @@ class BallTracker:
         self.is_bouncing = False
         self.last_status = ""
         self.last_status_frames = 0
+        self.last_bounce_pos = None
 
     def predict(self):
         pred = self.kf.predict()
@@ -83,17 +93,23 @@ class BallTracker:
         
         self.is_bouncing = False
         self.y_history.append(y)
-        if len(self.y_history) > 4:
+        if len(self.y_history) > 5:
             self.y_history.pop(0)
 
-        # Detect transition from falling (dy > 0) to rising (dy < 0)
-        if len(self.y_history) == 4:
-            dy1 = self.y_history[1] - self.y_history[0]
-            dy2 = self.y_history[2] - self.y_history[1]
-            dy3 = self.y_history[3] - self.y_history[2]
+        # Detect a local maximum in the y-coordinate array (ball bouncing off the physical floor)
+        # Smoothing over 5 frames handles motion blur drift much better than strict dy calculations
+        if len(self.y_history) == 5:
+            y0, y1, y2, y3, y4 = self.y_history
             
-            if dy1 > 1.0 and dy2 > 1.0 and dy3 < -1.0:
-                self.is_bouncing = True
+            # Check if y2 is the highest point (bottom of the bounce on screen)
+            if y2 > y0 and y2 > y1 and y2 > y3 and y2 > y4:
+                # Ensure the drop and rise are significant, not just bounding box jitter
+                drop_dist = y2 - min(y0, y1)
+                rise_dist = y2 - max(y3, y4)  # Ensure it actually went back up
+                
+                # If it dropped at least 2 pixels and rose at least 2 pixels around the peak...
+                if drop_dist > 2.0 and rise_dist > 2.0:
+                    self.is_bouncing = True
 
     def miss(self):
         self.last_seen += 1
@@ -121,7 +137,8 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         except StopIteration: break
 
         frame_counter += 1
-        best_obj_meta = None
+        best_objs = {0: None, 1: None}
+        
         l_obj = frame_meta.obj_meta_list
         while l_obj is not None:
             try:
@@ -129,7 +146,13 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
             
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
-                best_obj_meta = obj_meta
+                # Determine camera from tiled X coordinate (0-960 = Left, 960-1920 = Right)
+                c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
+                cam_id = 0 if c_x < 960 else 1
+                
+                # Keep highest confidence detection per camera side
+                if best_objs[cam_id] is None or obj_meta.confidence > best_objs[cam_id].confidence:
+                    best_objs[cam_id] = obj_meta
             else:
                 # Hide non-ball YOLO detections
                 obj_meta.rect_params.border_width = 0
@@ -138,62 +161,59 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             try: l_obj = l_obj.next
             except StopIteration: break
         
-        if best_obj_meta is not None:
-            # PARALLAX FIX: Evaluate at the *bottom center* of the ball bounding box (contact point with ground)
-            c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
-            c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
-            
-            # The 'source_id' maps to the pad_index of the streammux (0 = Left, 1 = Right)
-            detected_cam_id = frame_meta.source_id
-            tracker = trackers[detected_cam_id]
-            
-            # Update Tracker with new coords
-            tracker.update(c_x, c_y)
-            
-            total_detections += 1
-            
-            # Show Bounding Box
-            best_obj_meta.rect_params.border_width = 3
-            if detected_cam_id == 0:
-                best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
-            else:
-                best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
+        for cam_id, best_obj_meta in best_objs.items():
+            if best_obj_meta is not None:
+                # PARALLAX FIX: Evaluate at the *bottom center* of the ball bounding box (contact point with ground)
+                c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
+                c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
                 
-            # Log and calculate IN/OUT *ONLY* when the ball bounces
-            if tracker.is_bouncing:
-                feet_x, feet_y = mapper.pixel_to_court(detected_cam_id, (c_x, c_y))
-                is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
-                status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
+                tracker = trackers[cam_id]
+                tracker.update(c_x, c_y)
+                total_detections += 1
                 
-                print(f"[BOUNCE Frame {frame_counter}] Cam {detected_cam_id} | Pos: ({feet_x:.1f}ft, {feet_y:.1f}ft) | {status_text}")
-                
-                tracker.last_status = status_text
-                tracker.last_status_frames = 30 # Display status for 30 frames
-                
-            # Render Text over the box
-            if tracker.last_status_frames > 0:
-                best_obj_meta.text_params.display_text = tracker.last_status
-                best_obj_meta.text_params.font_params.font_size = 12
-                best_obj_meta.text_params.set_bg_clr = 1
-                if "IN" in tracker.last_status:
-                    best_obj_meta.text_params.text_bg_clr.set(0.0, 0.8, 0.0, 0.7) # Green BG
+                # Show Bounding Box
+                best_obj_meta.rect_params.border_width = 3
+                if cam_id == 0:
+                    best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
                 else:
-                    best_obj_meta.text_params.text_bg_clr.set(0.8, 0.0, 0.0, 0.7) # Red BG
-                tracker.last_status_frames -= 1
+                    best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
+                    
+                # Log and calculate IN/OUT *ONLY* when the ball bounces
+                if tracker.is_bouncing:
+                    feet_x, feet_y = mapper.pixel_to_court(cam_id, (c_x, c_y))
+                    is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
+                    status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
+                    
+                    print(f"[BOUNCE Frame {frame_counter}] Cam {cam_id} | Pos: ({feet_x:.1f}ft, {feet_y:.1f}ft) | {status_text}")
+                    
+                    tracker.last_status = status_text
+                    tracker.last_status_frames = 30 # Display status for 30 frames
+                    tracker.last_bounce_pos = (feet_x, feet_y)
+                    
+                # Render Text over the box
+                if tracker.last_status_frames > 0:
+                    best_obj_meta.text_params.display_text = tracker.last_status
+                    best_obj_meta.text_params.font_params.font_size = 12
+                    best_obj_meta.text_params.set_bg_clr = 1
+                    if "IN" in tracker.last_status:
+                        best_obj_meta.text_params.text_bg_clr.set(0.0, 0.8, 0.0, 0.7) # Green BG
+                    else:
+                        best_obj_meta.text_params.text_bg_clr.set(0.8, 0.0, 0.0, 0.7) # Red BG
+                    tracker.last_status_frames -= 1
+                else:
+                    best_obj_meta.text_params.display_text = "Tracking..."
+                    best_obj_meta.text_params.font_params.font_size = 8
+                    best_obj_meta.text_params.set_bg_clr = 1
+                    best_obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.5)
+                    
+                best_obj_meta.text_params.x_offset = int(best_obj_meta.rect_params.left)
+                best_obj_meta.text_params.y_offset = max(0, int(best_obj_meta.rect_params.top) - 20)
+                best_obj_meta.text_params.font_params.font_name = "Serif"
+                best_obj_meta.text_params.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
+    
             else:
-                best_obj_meta.text_params.display_text = "Tracking..."
-                best_obj_meta.text_params.font_params.font_size = 8
-                best_obj_meta.text_params.set_bg_clr = 1
-                best_obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.5)
-                
-            best_obj_meta.text_params.x_offset = int(best_obj_meta.rect_params.left)
-            best_obj_meta.text_params.y_offset = max(0, int(best_obj_meta.rect_params.top) - 20)
-            best_obj_meta.text_params.font_params.font_name = "Serif"
-            best_obj_meta.text_params.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
-
-        else:
-            # Miss on both trackers if no detection this frame
-            for t in trackers.values(): t.miss()
+                # Miss on tracker if no detection this frame for this camera side
+                trackers[cam_id].miss()
 
         # Draw Kalman-smoothed circle overlay for each active tracker
         for cam_id, tracker in trackers.items():
@@ -233,6 +253,8 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 line_idx += 1
                 
         pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta_lines)
+
+
 
         if frame_counter % 60 == 0:
             print(f"Stats Update: Processed {frame_counter} frames. Handled {total_detections} ball detections.")
