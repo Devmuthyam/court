@@ -64,6 +64,34 @@ def init_calibration():
 
 init_calibration()
 
+# Load lens calibration data for undistortion
+lens_calib = {}
+try:
+    with open("lens_calib.json", "r") as f:
+        lens_calib = json.load(f)
+        # Convert lists back to numpy arrays for OpenCV
+        for cam in lens_calib:
+            lens_calib[cam]['camera_matrix'] = np.array(lens_calib[cam]['camera_matrix'], dtype=np.float32)
+            lens_calib[cam]['dist_coeffs'] = np.array(lens_calib[cam]['dist_coeffs'], dtype=np.float32)
+    print("Loaded lens calibration successfully.")
+except FileNotFoundError:
+    print("WARNING: lens_calib.json not found. Proceeding without lens undistortion.") # Graceful fallback if missing
+
+def undistort_point(c_x, c_y, cam_id):
+    """ Helper to undistort a single point using loaded camera matrix and dist coeffs. """
+    cam_key = "left_camera" if cam_id == 0 else "right_camera"
+    if cam_key not in lens_calib:
+        return c_x, c_y
+    
+    # Needs to be shape (1, 1, 2) for cv2.undistortPoints
+    pt = np.array([[[float(c_x), float(c_y)]]], dtype=np.float32)
+    mtx = lens_calib[cam_key]['camera_matrix']
+    dist = lens_calib[cam_key]['dist_coeffs']
+    
+    # Undistort the point, then re-project it using the same camera matrix so it matches the homography scale
+    undistorted_pt = cv2.undistortPoints(pt, mtx, dist, P=mtx)
+    return undistorted_pt[0][0][0], undistorted_pt[0][0][1]
+
 # --- KALMAN FILTER & BOUNCE DETECTION ---
 class BallTracker:
     def __init__(self):
@@ -184,7 +212,9 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     
                 # Log and calculate IN/OUT *ONLY* when the ball bounces
                 if tracker.is_bouncing:
-                    feet_x, feet_y = mapper.pixel_to_court(cam_id, (c_x, c_y))
+                    # Apply lens undistortion to the point before projecting to court space  
+                    u_x, u_y = undistort_point(c_x, c_y, cam_id)
+                    feet_x, feet_y = mapper.pixel_to_court(cam_id, (u_x, u_y))
                     is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
                     status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
                     
