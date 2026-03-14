@@ -145,6 +145,10 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
             except StopIteration: break
             
+            # REMOVE AFTER TESTING
+            if frame_counter <= 10:
+                print(f"[DEBUG Frame {frame_counter}] raw detection - class_id: {obj_meta.class_id}, confidence: {obj_meta.confidence:.4f}")
+
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
                 # Determine camera from tiled X coordinate (0-960 = Left, 960-1920 = Right)
                 c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)

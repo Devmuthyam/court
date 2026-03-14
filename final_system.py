@@ -98,7 +98,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
             except StopIteration: break
             
-            if obj_meta.class_id == 32 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
+            if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
                 c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
                 c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
                 detected_coords = (c_x, c_y)
