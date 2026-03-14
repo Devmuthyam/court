@@ -98,6 +98,18 @@ else
 fi
 
 # -------------------------------------------------------------------
+# STEP 5: Set Max Performance Mode
+# -------------------------------------------------------------------
+echo ""
+echo "[5/5] Configuring Jetson for maximum performance..."
+echo "      - Setting mode to MAXN (0)"
+sudo nvpmodel -m 0
+echo "      - Locking clocks to maximum frequency"
+# Sustained AI inference will thermally throttle without this system-level lock
+sudo jetson_clocks
+echo "      Performance mode configured."
+
+# -------------------------------------------------------------------
 # DONE
 # -------------------------------------------------------------------
 echo ""
