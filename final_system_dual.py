@@ -1,9 +1,7 @@
 import argparse
 import sys
-import time
 import numpy as np
 import gi
-import os
 import cv2
 import json
 import signal
@@ -104,46 +102,52 @@ class BallTracker:
         self.found = False
         
         # Bounce logic
-        self.y_history = []
+        self.feet_history = []
         self.is_bouncing = False
         self.last_status = ""
         self.last_status_frames = 0
         self.last_bounce_pos = None
+        self.last_bounce_frame = -999
 
     def predict(self):
         pred = self.kf.predict()
         return float(pred[0]), float(pred[1])
 
-    def update(self, x, y):
+    def update(self, x, y, feet_x, feet_y):
+        """
+        Updates the Kalman filter with new tracked coordinates and evaluates for bounces
+        using a court-plane gating approach. A bounce is confirmed if the detected position 
+        is mapped to the court plane and remains stable across a window of recent frames, 
+        indicating the ball is on the ground rather than exhibiting parallax drift in the air.
+        """
         self.kf.correct(np.array([[np.float32(x)], [np.float32(y)]]))
         self.found = True
         self.last_seen = 0
-        
         self.is_bouncing = False
-        self.y_history.append(y)
-        if len(self.y_history) > 5:
-            self.y_history.pop(0)
+        
+        # Keep track of the last 4 mapped positions
+        self.feet_history.append((feet_x, feet_y))
+        if len(self.feet_history) > 4:
+            self.feet_history.pop(0)
 
-        # Detect a local maximum in the y-coordinate array (ball bouncing off the physical floor)
-        # Smoothing over 5 frames handles motion blur drift much better than strict dy calculations
-        if len(self.y_history) == 5:
-            y0, y1, y2, y3, y4 = self.y_history
+        # Court-plane gating logic: wait for a full window
+        if len(self.feet_history) == 4:
+            xs = [pos[0] for pos in self.feet_history]
+            ys = [pos[1] for pos in self.feet_history]
             
-            # Check if y2 is the highest point (bottom of the bounce on screen)
-            if y2 > y0 and y2 > y1 and y2 > y3 and y2 > y4:
-                # Ensure the drop and rise are significant, not just bounding box jitter
-                drop_dist = y2 - min(y0, y1)
-                rise_dist = y2 - max(y3, y4)  # Ensure it actually went back up
-                
-                # If it dropped at least 2 pixels and rose at least 2 pixels around the peak...
-                if drop_dist > 2.0 and rise_dist > 2.0:
-                    self.is_bouncing = True
+            x_spread = max(xs) - min(xs)
+            y_spread = max(ys) - min(ys)
+            
+            # If spread is small (< 1.0 ft on both axes), ball is stable on court plane -> BOUNCE
+            if x_spread < 1.0 and y_spread < 1.0:
+                self.is_bouncing = True
+                self.feet_history.clear() # Clear history to prep for next bounce
 
     def miss(self):
         self.last_seen += 1
         if self.last_seen > 10: 
             self.found = False
-            self.y_history.clear()
+            self.feet_history.clear()
 
 # One tracker per camera to avoid cross-camera position corruption
 trackers = {0: BallTracker(), 1: BallTracker()}
@@ -199,8 +203,12 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
                 c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
                 
+                # Compute court mapping FIRST so it can be fed to tracker logic
+                u_x, u_y = undistort_point(c_x, c_y, cam_id)
+                feet_x, feet_y = mapper.pixel_to_court(cam_id, (u_x, u_y))
+
                 tracker = trackers[cam_id]
-                tracker.update(c_x, c_y)
+                tracker.update(c_x, c_y, feet_x, feet_y)
                 total_detections += 1
                 
                 # Show Bounding Box
@@ -212,9 +220,23 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     
                 # Log and calculate IN/OUT *ONLY* when the ball bounces
                 if tracker.is_bouncing:
-                    # Apply lens undistortion to the point before projecting to court space  
-                    u_x, u_y = undistort_point(c_x, c_y, cam_id)
-                    feet_x, feet_y = mapper.pixel_to_court(cam_id, (u_x, u_y))
+                    # Guard 1 — homography validity zone
+                    if feet_y > 20.0:
+                        print(f"[SKIP] Bounce at {feet_y:.1f}ft — outside reliable homography zone")
+                        continue
+                        
+                    # Guard 2 — cross-camera temporal deduplication
+                    other_cam_id = 1 if cam_id == 0 else 0
+                    other_tracker = trackers[other_cam_id]
+                    
+                    if other_tracker.last_bounce_pos is not None:
+                        frames_since_other = frame_counter - other_tracker.last_bounce_frame
+                        if frames_since_other <= 8:
+                            dist = np.sqrt((feet_x - other_tracker.last_bounce_pos[0])**2 + (feet_y - other_tracker.last_bounce_pos[1])**2)
+                            if dist <= 2.0:
+                                print(f"[DEDUP] Suppressed duplicate bounce from cam {cam_id}")
+                                continue
+                                
                     is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
                     status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
                     
@@ -223,6 +245,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     tracker.last_status = status_text
                     tracker.last_status_frames = 30 # Display status for 30 frames
                     tracker.last_bounce_pos = (feet_x, feet_y)
+                    tracker.last_bounce_frame = frame_counter
                     
                 # Render Text over the box
                 if tracker.last_status_frames > 0:
