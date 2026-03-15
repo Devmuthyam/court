@@ -56,6 +56,9 @@ dataset_raw/labels/
 *.engine
 *.onnx
 *.pt
+# Track custom-trained model files (needed for TensorRT engine build)
+!best.pt
+!best.onnx
 
 # Pytest
 .pytest_cache/

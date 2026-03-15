@@ -10,8 +10,9 @@ Real-time pickleball ball detection and IN/OUT line-calling system powered by **
 3. [DeepStream Installation](#3-deepstream-installation)
 4. [Calibration Workflow](#4-calibration-workflow)
 5. [Running the Scripts](#5-running-the-scripts)
-6. [Repository Structure](#6-repository-structure)
-7. [Troubleshooting](#7-troubleshooting)
+6. [Custom Model ONNX Export](#6-custom-model-onnx-export)
+7. [Repository Structure](#7-repository-structure)
+8. [Troubleshooting](#8-troubleshooting)
 
 ---
 
@@ -209,7 +210,42 @@ python3 final_system.py
 
 ---
 
-## 6. Repository Structure
+## 6. Custom Model ONNX Export
+
+> ⚠️ **Critical**: You must use DeepStream-Yolo's export utility — **not** raw `model.export()` from Ultralytics.
+
+The DeepStream-Yolo custom parser (`NvDsInferParseYolo`) expects a specific output tensor format with **6 values per detection**: `[x1, y1, x2, y2, confidence, class_id]`, with end-to-end NMS baked into the ONNX graph.
+
+A raw Ultralytics export produces YOLOv8's native format `(batch, 5, num_anchors)` which the parser **cannot parse**, resulting in **0 detections** even though the engine builds and loads successfully.
+
+### Correct Export Method
+
+```bash
+cd DeepStream-Yolo
+python3 utils/export_yoloV8.py -w ../best.pt --dynamic
+```
+
+This produces a compatible `best.onnx` with the NMS post-processing layer included.
+
+### After Re-exporting
+
+Always delete the cached TensorRT engine so it rebuilds from the new ONNX:
+```bash
+rm -f model_b*_gpu0_*.engine
+```
+
+### Format Comparison
+
+| | Raw Ultralytics Export | DeepStream-Yolo Export |
+|---|---|---|
+| Output shape | `(1, 5, 18900)` | `(1, 18900, 6)` |
+| Format | `[cx, cy, w, h, class_score]` transposed | `[x1, y1, x2, y2, conf, class_id]` |
+| NMS | Not included | End-to-end NMS in ONNX |
+| Works with parser? | ❌ No — 0 detections | ✅ Yes |
+
+---
+
+## 7. Repository Structure
 
 ```
 court/
@@ -233,13 +269,15 @@ court/
 │
 ├── court_calib.json                     # Saved calibration data
 ├── court_map.jpg                        # Reference court image
-├── model_b2_gpu0_fp32.engine            # ← Auto-built on first run (not in Git)
+├── labels.txt                           # Class labels ("balls" for custom model)
+├── lens_calib.json                      # Lens distortion calibration (optional)
+├── model_b1_gpu0_fp32.engine            # ← Auto-built on first run (not in Git)
 └── *.mp4                                # Video files (not in Git)
 ```
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 ### `ImportError: No module named 'pyds'`
 ```bash
@@ -276,6 +314,25 @@ python3 -c "from ultralytics import YOLO; YOLO('yolov8s.pt').export(format='onnx
 mv yolov8s.onnx DeepStream-Yolo/
 ```
 
+### 0 detections — model runs but no balls detected
+This is almost always an **ONNX export format mismatch**. The model's output tensor format doesn't match what the DeepStream-Yolo parser expects.
+
+**Symptoms:**
+- Engine builds and loads successfully
+- `Stats Update: Processed X frames. Handled 0 ball detections.`
+- No debug output from raw detection prints
+
+**Fix:** Re-export using DeepStream-Yolo's utility (see [Section 6](#6-custom-model-onnx-export)):
+```bash
+cd DeepStream-Yolo
+python3 utils/export_yoloV8.py -w ../best.pt --dynamic
+cd ..
+rm -f model_b*_gpu0_*.engine
+python3 final_system_dual.py --left left_cam.mp4 --right right_cam.mp4
+```
+
+> ⚠️ **Never** use `model.export()` from Ultralytics directly — it produces an incompatible output format.
+
 ### Display not working (headless Jetson)
 Change the sink in the script from `nveglglessink` to `fakesink`:
 ```python
@@ -284,4 +341,4 @@ sink = Gst.ElementFactory.make("fakesink", "sink")
 
 ---
 
-*Last updated: February 2026 | Platform: NVIDIA Jetson JetPack 6.x + DeepStream 7.1*
+*Last updated: March 2026 | Platform: NVIDIA Jetson JetPack 6.x + DeepStream 7.1*
