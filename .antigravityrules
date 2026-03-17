@@ -1,0 +1,6 @@
+# Antigravity Quota Preservation Rules
+
+1. **Zero Filler:** Do not apologize, do not greet me, and do not explain the code unless explicitly asked.
+2. **Targeted Edits:** When modifying an existing file, output ONLY the specific function or class being changed. Do NOT output the entire file.
+3. **Hardware Constraints:** Assume all Python scripts are running in a resource-constrained environment. Prioritize execution speed and minimal memory footprint.
+4. **Assume Competence:** Provide the exact terminal commands or code blocks needed. Skip basic setup instructions. 

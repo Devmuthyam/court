@@ -157,7 +157,7 @@ Calibration maps pixel coordinates from each camera to real-world court coordina
 
 **Dual camera (two separate feeds):**
 ```bash
-python3 save_map_dual.py --left left_cam.mp4 --right right_cam.mp4
+python3 save_map_dual.py --left left_cam_split.mp4 --right right_cam_split.mp4
 # → Saves: court_map.jpg (1920×800 side-by-side)
 ```
 

@@ -1,0 +1,18 @@
+# Computer Vision & Hardware files
+*.pt
+*.onnx
+/runs/
+/dataset/images/
+/dataset/labels/
+/test_frames/
+
+# Web Scraping & Data Dumps
+*.csv
+*.json
+/scraped_data/
+/archives/
+
+# General Environment
+venv/
+node_modules/
+__pycache__/

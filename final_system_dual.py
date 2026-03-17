@@ -30,37 +30,38 @@ TILED_HEIGHT = 800
 # --- INITIALIZE THE LOGIC ENGINE ---
 mapper = HomographyMapper()
 
-# Manual Calibration Data from your clicks
-# Point Order: Top-Left, Top-Right, Bottom-Left, Bottom-Right
-# Note: In court coordinates (0 to 20ft wide, 0 to 44ft long)
-calib_data = {
-    "left_camera": {
-        "src": [[74, 113], [576, 81], [337, 591], [885, 290]],
-        # Left camera looks toward the net.
-        # TL = (0, 15) Kitchen Left, TR = (20, 15) Kitchen Right
-        # BL = (0, 0) Baseline Left, BR = (20, 0) Baseline Right
-        "dst": [[0, 15], [20, 15], [0, 0], [20, 0]]
-    },
-    "right_camera": {
-        "src": [[1384, 194], [1850, 307], [1062, 345], [1579, 718]],
-        # Right camera looks from the Sideline across the court towards the net.
-        # P0 (Top on image) = Far Sideline/Kitchen -> (20, 29)
-        # P1 (Right on image) = Far Sideline/Baseline -> (20, 44)
-        # P2 (Left on image) = Near Sideline/Kitchen -> (0, 29)
-        # P3 (Bottom on image) = Near Sideline/Baseline -> (0, 44)
-        "dst": [[20, 29], [20, 44], [0, 29], [0, 44]]
-    }
-}
-
-# Load the matrices into the mapper
+# Load Calibration Data from JSON
 def init_calibration():
-    for cam_id, key in enumerate(["left_camera", "right_camera"]):
-        src = np.array(calib_data[key]["src"], dtype=np.float32)
-        dst = np.array(calib_data[key]["dst"], dtype=np.float32)
-        H, _ = cv2.findHomography(src, dst)
-        mapper.H_by_camera[cam_id] = H
+    global calib_data
+    try:
+        with open("court_calib.json", "r") as f:
+            calib_data = json.load(f)
+        print("Loaded court calibration successfully.")
+        
+        for cam_id, key in enumerate(["left_camera", "right_camera"]):
+            if key in calib_data:
+                # Use src_pixels and dst_court from JSON
+                src = np.array(calib_data[key]["src_pixels"], dtype=np.float32)
+                dst = np.array(calib_data[key]["dst_court"], dtype=np.float32)
+                H, _ = cv2.findHomography(src, dst)
+                mapper.H_by_camera[cam_id] = H
+            else:
+                print(f"WARNING: MISSING calibration data for {key}")
+    except FileNotFoundError:
+        print("ERROR: court_calib.json not found! Using hardcoded fallback.")
+        # Fallback to internal defaults if file missing
+        fallback_data = {
+            "left_camera": {"src": [[74, 113], [576, 81], [337, 591], [885, 290]], "dst": [[0, 22], [20, 22], [0, 0], [20, 0]]},
+            "right_camera": {"src": [[1384, 194], [1850, 307], [1062, 345], [1579, 718]], "dst": [[0, 22], [20, 22], [0, 44], [20, 44]]}
+        }
+        for cam_id, key in enumerate(["left_camera", "right_camera"]):
+            src = np.array(fallback_data[key]["src"], dtype=np.float32)
+            dst = np.array(fallback_data[key]["dst"], dtype=np.float32)
+            H, _ = cv2.findHomography(src, dst)
+            mapper.H_by_camera[cam_id] = H
 
 init_calibration()
+
 
 # Load lens calibration data for undistortion
 lens_calib = {}
@@ -296,18 +297,19 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         
         # Left (Green) and Right (Yellow)
         for cam, color in [("left_camera", (0.0, 1.0, 0.0, 1.0)), ("right_camera", (1.0, 1.0, 0.0, 1.0))]:
-            src = calib_data[cam]["src"]
-            # Connect the corners: TL(0) to TR(1), TR(1) to BR(3), BR(3) to BL(2), BL(2) to TL(0)
-            edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
-            for p1_idx, p2_idx in edges:
-                lp = display_meta_lines.line_params[line_idx]
-                lp.x1 = int(src[p1_idx][0])
-                lp.y1 = int(src[p1_idx][1])
-                lp.x2 = int(src[p2_idx][0])
-                lp.y2 = int(src[p2_idx][1])
-                lp.line_width = 3
-                lp.line_color.set(*color)
-                line_idx += 1
+            if cam in calib_data:
+                src = calib_data[cam]["src_pixels"]
+                # Connect the corners: TL(0) to TR(1), TR(1) to BR(3), BR(3) to BL(2), BL(2) to TL(0)
+                edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
+                for p1_idx, p2_idx in edges:
+                    lp = display_meta_lines.line_params[line_idx]
+                    lp.x1 = int(src[p1_idx][0])
+                    lp.y1 = int(src[p1_idx][1])
+                    lp.x2 = int(src[p2_idx][0])
+                    lp.y2 = int(src[p2_idx][1])
+                    lp.line_width = 3
+                    lp.line_color.set(*color)
+                    line_idx += 1
                 
         pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta_lines)
 
