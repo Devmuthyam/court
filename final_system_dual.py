@@ -208,7 +208,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
             
             # REMOVE AFTER TESTING
-            if frame_counter <= 100000:
+            if frame_counter <= 300:
                 print(f"[DEBUG Frame {frame_counter}] raw detection - class_id: {obj_meta.class_id}, confidence: {obj_meta.confidence:.4f}")
 
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
@@ -261,6 +261,10 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     
                 # Log and calculate IN/OUT *ONLY* when the ball bounces
                 if tracker.is_bouncing:
+                    if not (-2.0 <= feet_x <= COURT_WIDTH_FT + 2.0):
+                        print(f"[SKIP] Bounce at ({feet_x:.1f}ft, {feet_y:.1f}ft) — outside court X bounds")
+                        continue
+
                     # Guard 1 — homography validity zone
                     if feet_y > 20.0:
                         print(f"[SKIP] Bounce at {feet_y:.1f}ft — outside reliable homography zone")
