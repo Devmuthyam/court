@@ -5,6 +5,9 @@ import gi
 import cv2
 import json
 import signal
+import threading
+import termios
+import tty
 
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst, GLib
@@ -19,7 +22,10 @@ LEFT_VIDEO_PATH = "/home/chetan/Desktop/court/left_cam_split.mp4"
 RIGHT_VIDEO_PATH = "/home/chetan/Desktop/court/right_cam_split.mp4"
 # --- CONFIGURATION ---
 CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
-CONFIDENCE_THRESHOLD = 0.25 
+CONFIDENCE_THRESHOLD = 0.75 
+MIN_BALL_SIZE = 5 
+MIN_DISPLACEMENT = 25 # Pixels the ball must move from its origin to be "confirmed"
+MIN_VELOCITY = 4.0    # Minimum pixels/frame to be considered "moving" like a ball
 
 # --- DIMENSIONS ---
 CAM_CROP_WIDTH = 960 
@@ -109,6 +115,10 @@ class BallTracker:
         self.last_status_frames = 0
         self.last_bounce_pos = None
         self.last_bounce_frame = -999
+        self.first_pos = None
+        self.last_pixel_pos = None
+        self.max_velocity_seen = 0.0
+        self.is_confirmed = False
 
     def predict(self):
         pred = self.kf.predict()
@@ -118,9 +128,23 @@ class BallTracker:
         """
         Updates the Kalman filter with new tracked coordinates and evaluates for bounces
         using a court-plane gating approach. A bounce is confirmed if the detected position 
-        is mapped to the court plane and remains stable across a window of recent frames, 
-        indicating the ball is on the ground rather than exhibiting parallax drift in the air.
+        is mapped to the court plane and remains stable across a window of recent frames.
         """
+        if self.first_pos is None:
+            self.first_pos = (x, y)
+        
+        # Calculate instantaneous velocity (pixels per frame)
+        if self.last_pixel_pos is not None:
+            vel = np.sqrt((x - self.last_pixel_pos[0])**2 + (y - self.last_pixel_pos[1])**2)
+            self.max_velocity_seen = max(self.max_velocity_seen, vel)
+        self.last_pixel_pos = (x, y)
+        
+        # Confirmation check: Has the object actually MOVED from its starting spot?
+        # AND has it ever moved at a velocity high enough to be a ball?
+        displacement = np.sqrt((x - self.first_pos[0])**2 + (y - self.first_pos[1])**2)
+        if displacement > MIN_DISPLACEMENT and self.max_velocity_seen > MIN_VELOCITY:
+            self.is_confirmed = True
+
         self.kf.correct(np.array([[np.float32(x)], [np.float32(y)]]))
         self.found = True
         self.last_seen = 0
@@ -140,7 +164,8 @@ class BallTracker:
             y_spread = max(ys) - min(ys)
             
             # If spread is small (< 1.0 ft on both axes), ball is stable on court plane -> BOUNCE
-            if x_spread < 1.0 and y_spread < 1.0:
+            # Filter: Only allow bounce if the ball has actually been confirmed by motion
+            if x_spread < 1.0 and y_spread < 1.0 and self.is_confirmed:
                 self.is_bouncing = True
                 self.feet_history.clear() # Clear history to prep for next bounce
 
@@ -149,6 +174,10 @@ class BallTracker:
         if self.last_seen > 10: 
             self.found = False
             self.feet_history.clear()
+            self.first_pos = None
+            self.last_pixel_pos = None
+            self.max_velocity_seen = 0.0
+            self.is_confirmed = False
 
 # One tracker per camera to avoid cross-camera position corruption
 trackers = {0: BallTracker(), 1: BallTracker()}
@@ -179,17 +208,24 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
             
             # REMOVE AFTER TESTING
-            if frame_counter <= 10:
+            if frame_counter <= 100000:
                 print(f"[DEBUG Frame {frame_counter}] raw detection - class_id: {obj_meta.class_id}, confidence: {obj_meta.confidence:.4f}")
 
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
                 # Determine camera from tiled X coordinate (0-960 = Left, 960-1920 = Right)
                 c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
+                c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
                 cam_id = 0 if c_x < 960 else 1
                 
-                # Keep highest confidence detection per camera side
-                if best_objs[cam_id] is None or obj_meta.confidence > best_objs[cam_id].confidence:
-                    best_objs[cam_id] = obj_meta
+                # --- APPLY FILTERS ---
+                # Filter 1: Small Noise (Ignore tiny white dots)
+                if obj_meta.rect_params.width < MIN_BALL_SIZE or obj_meta.rect_params.height < MIN_BALL_SIZE:
+                    obj_meta.rect_params.border_width = 0
+                    obj_meta.text_params.display_text = ""
+                else:
+                    # Keep highest confidence detection per camera side
+                    if best_objs[cam_id] is None or obj_meta.confidence > best_objs[cam_id].confidence:
+                        best_objs[cam_id] = obj_meta
             else:
                 # Hide non-ball YOLO detections
                 obj_meta.rect_params.border_width = 0
@@ -199,6 +235,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
         
         for cam_id, best_obj_meta in best_objs.items():
+            tracker = trackers[cam_id]
             if best_obj_meta is not None:
                 # PARALLAX FIX: Evaluate at the *bottom center* of the ball bounding box (contact point with ground)
                 c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
@@ -208,16 +245,19 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 u_x, u_y = undistort_point(c_x, c_y, cam_id)
                 feet_x, feet_y = mapper.pixel_to_court(cam_id, (u_x, u_y))
 
-                tracker = trackers[cam_id]
                 tracker.update(c_x, c_y, feet_x, feet_y)
                 total_detections += 1
                 
-                # Show Bounding Box
-                best_obj_meta.rect_params.border_width = 3
-                if cam_id == 0:
-                    best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
+                # Render logic: Only show UI if tracker is confirmed by motion
+                if tracker.is_confirmed:
+                    # Show Bounding Box
+                    best_obj_meta.rect_params.border_width = 3
+                    if cam_id == 0:
+                        best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
+                    else:
+                        best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
                 else:
-                    best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
+                    best_obj_meta.rect_params.border_width = 0
                     
                 # Log and calculate IN/OUT *ONLY* when the ball bounces
                 if tracker.is_bouncing:
@@ -258,11 +298,13 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     else:
                         best_obj_meta.text_params.text_bg_clr.set(0.8, 0.0, 0.0, 0.7) # Red BG
                     tracker.last_status_frames -= 1
-                else:
+                elif tracker.is_confirmed:
                     best_obj_meta.text_params.display_text = "Tracking..."
                     best_obj_meta.text_params.font_params.font_size = 8
                     best_obj_meta.text_params.set_bg_clr = 1
                     best_obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.5)
+                else:
+                    best_obj_meta.text_params.display_text = ""
                     
                 best_obj_meta.text_params.x_offset = int(best_obj_meta.rect_params.left)
                 best_obj_meta.text_params.y_offset = max(0, int(best_obj_meta.rect_params.top) - 20)
@@ -276,7 +318,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         # Draw Kalman-smoothed circle overlay for each active tracker
         for cam_id, tracker in trackers.items():
             smooth_x, smooth_y = tracker.predict()
-            if tracker.found:
+            if tracker.found and tracker.is_confirmed:
                 display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
                 display_meta.num_rects = 1
                 rect = display_meta.rect_params[0]
@@ -371,6 +413,34 @@ def bus_call(bus, message, loop):
         loop.quit()
     return True
 
+def keyboard_listener(pipeline, loop):
+    """
+    Listens for single keypresses in the terminal to control the pipeline.
+    'p' = Pause, 'r' = Resume, 'q' = Quit (Graceful EOS)
+    """
+    print("\n--- KEYBOARD CONTROLS ---")
+    print(" [p] - Pause")
+    print(" [r] - Resume")
+    print(" [q] - Quit (Graceful)")
+    print("-------------------------\n")
+    
+    try:
+        tty.setcbreak(sys.stdin.fileno())
+        while True:
+            key = sys.stdin.read(1).lower()
+            if key == 'q':
+                print("\n'q' pressed. Sending EOS...")
+                pipeline.send_event(Gst.Event.new_eos())
+                break
+            elif key == 'p':
+                print("\n'p' pressed. Pausing...")
+                pipeline.set_state(Gst.State.PAUSED)
+            elif key == 'r':
+                print("\n'r' pressed. Resuming...")
+                pipeline.set_state(Gst.State.PLAYING)
+    except Exception:
+        pass # Errors in thread shouldn't crash main; restoration handled in main()
+
 # --- PIPELINE MAIN ---
 def main():
     global pipeline
@@ -462,14 +532,24 @@ def main():
     bus.add_signal_watch()
     bus.connect("message", bus_call, loop)
 
+    kb_thread = threading.Thread(target=keyboard_listener, args=(pipeline, loop), daemon=True)
+    kb_thread.start()
+
+    # Save initial terminal settings for restoration in finally block
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+
     pipeline.set_state(Gst.State.PLAYING)
     print("LOGIC ENGINE ACTIVE: Monitoring Pickleball Boundaries (Dual Video, 20x44ft)...")
     try:
         loop.run()
     except Exception as e:
-        print(e)
-        pass
-    pipeline.set_state(Gst.State.NULL)
+        print(f"Loop error: {e}")
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+        # CRITICAL: Always restore terminal settings
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        print("Pipeline stopped. Terminal settings restored.")
     
     print(f"--- SUMMARY ---")
     print(f"Total Frames Processed: {frame_counter}")
