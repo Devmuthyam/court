@@ -137,6 +137,12 @@ class BallTracker:
         if self.last_pixel_pos is not None:
             vel = np.sqrt((x - self.last_pixel_pos[0])**2 + (y - self.last_pixel_pos[1])**2)
             self.max_velocity_seen = max(self.max_velocity_seen, vel)
+            
+            if vel > 150:
+                self.is_confirmed = False
+                self.first_pos = (x, y)
+                self.max_velocity_seen = 0.0
+
         self.last_pixel_pos = (x, y)
         
         # Confirmation check: Has the object actually MOVED from its starting spot?
