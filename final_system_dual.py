@@ -57,8 +57,38 @@ def init_calibration():
         print("ERROR: court_calib.json not found! Using hardcoded fallback.")
         # Fallback to internal defaults if file missing
         fallback_data = {
-            "left_camera": {"src": [[74, 113], [576, 81], [337, 591], [885, 290]], "dst": [[0, 22], [20, 22], [0, 0], [20, 0]]},
-            "right_camera": {"src": [[1384, 194], [1850, 307], [1062, 345], [1579, 718]], "dst": [[0, 22], [20, 22], [0, 44], [20, 44]]}
+            "left_camera": {"src": [[
+                10,
+                325
+            ],
+            [
+                564,
+                299
+            ],
+            [
+                145,
+                641
+            ],
+            [
+                948,
+                391
+            ]], "dst": [[0, 22], [20, 22], [0, 0], [20, 0]]},
+            "right_camera": {"src": [[
+                1363,
+                366
+            ],
+            [
+                1912,
+                333
+            ],
+            [
+                972,
+                508
+            ],
+            [
+                1797,
+                685
+            ]], "dst": [[0, 22], [20, 22], [0, 44], [20, 44]]}
         }
         for cam_id, key in enumerate(["left_camera", "right_camera"]):
             src = np.array(fallback_data[key]["src"], dtype=np.float32)
