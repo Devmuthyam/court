@@ -1,13 +1,12 @@
 import argparse
 import sys
+import time
 import numpy as np
 import gi
+import os
 import cv2
 import json
 import signal
-import threading
-import termios
-import tty
 
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst, GLib
@@ -22,10 +21,7 @@ LEFT_VIDEO_PATH = "/home/chetan/Desktop/court/left_cam_split.mp4"
 RIGHT_VIDEO_PATH = "/home/chetan/Desktop/court/right_cam_split.mp4"
 # --- CONFIGURATION ---
 CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
-CONFIDENCE_THRESHOLD = 0.75 
-MIN_BALL_SIZE = 5 
-MIN_DISPLACEMENT = 25 # Pixels the ball must move from its origin to be "confirmed"
-MIN_VELOCITY = 4.0    # Minimum pixels/frame to be considered "moving" like a ball
+CONFIDENCE_THRESHOLD = 0.25 
 
 # --- DIMENSIONS ---
 CAM_CROP_WIDTH = 960 
@@ -36,96 +32,37 @@ TILED_HEIGHT = 800
 # --- INITIALIZE THE LOGIC ENGINE ---
 mapper = HomographyMapper()
 
-# Load Calibration Data from JSON
+# Manual Calibration Data from your clicks
+# Point Order: Top-Left, Top-Right, Bottom-Left, Bottom-Right
+# Note: In court coordinates (0 to 20ft wide, 0 to 44ft long)
+calib_data = {
+    "left_camera": {
+        "src": [[10, 325], [564, 299], [145, 641], [948, 391]],
+        # Left camera looks toward the net.
+        # TL = (0, 15) Kitchen Left, TR = (20, 15) Kitchen Right
+        # BL = (0, 0) Baseline Left, BR = (20, 0) Baseline Right
+        "dst": [[0, 15], [20, 15], [0, 0], [20, 0]]
+    },
+    "right_camera": {
+        "src": [[1363, 366], [1912, 333], [972, 508], [1797, 685]],
+        # Right camera looks from the Sideline across the court towards the net.
+        # P0 (Top on image) = Far Sideline/Kitchen -> (20, 29)
+        # P1 (Right on image) = Far Sideline/Baseline -> (20, 44)
+        # P2 (Left on image) = Near Sideline/Kitchen -> (0, 29)
+        # P3 (Bottom on image) = Near Sideline/Baseline -> (0, 44)
+        "dst": [[20, 29], [20, 44], [0, 29], [0, 44]]
+    }
+}
+
+# Load the matrices into the mapper
 def init_calibration():
-    global calib_data
-    try:
-        with open("court_calib.json", "r") as f:
-            calib_data = json.load(f)
-        print("Loaded court calibration successfully.")
-        
-        for cam_id, key in enumerate(["left_camera", "right_camera"]):
-            if key in calib_data:
-                # Use src_pixels and dst_court from JSON
-                src = np.array(calib_data[key]["src_pixels"], dtype=np.float32)
-                dst = np.array(calib_data[key]["dst_court"], dtype=np.float32)
-                H, _ = cv2.findHomography(src, dst)
-                mapper.H_by_camera[cam_id] = H
-            else:
-                print(f"WARNING: MISSING calibration data for {key}")
-    except FileNotFoundError:
-        print("ERROR: court_calib.json not found! Using hardcoded fallback.")
-        # Fallback to internal defaults if file missing
-        fallback_data = {
-            "left_camera": {"src": [[
-                10,
-                325
-            ],
-            [
-                564,
-                299
-            ],
-            [
-                145,
-                641
-            ],
-            [
-                948,
-                391
-            ]], "dst": [[0, 22], [20, 22], [0, 0], [20, 0]]},
-            "right_camera": {"src": [[
-                1363,
-                366
-            ],
-            [
-                1912,
-                333
-            ],
-            [
-                972,
-                508
-            ],
-            [
-                1797,
-                685
-            ]], "dst": [[0, 22], [20, 22], [0, 44], [20, 44]]}
-        }
-        for cam_id, key in enumerate(["left_camera", "right_camera"]):
-            src = np.array(fallback_data[key]["src"], dtype=np.float32)
-            dst = np.array(fallback_data[key]["dst"], dtype=np.float32)
-            H, _ = cv2.findHomography(src, dst)
-            mapper.H_by_camera[cam_id] = H
+    for cam_id, key in enumerate(["left_camera", "right_camera"]):
+        src = np.array(calib_data[key]["src"], dtype=np.float32)
+        dst = np.array(calib_data[key]["dst"], dtype=np.float32)
+        H, _ = cv2.findHomography(src, dst)
+        mapper.H_by_camera[cam_id] = H
 
 init_calibration()
-
-
-# Load lens calibration data for undistortion
-lens_calib = {}
-try:
-    with open("lens_calib.json", "r") as f:
-        lens_calib = json.load(f)
-        # Convert lists back to numpy arrays for OpenCV
-        for cam in lens_calib:
-            lens_calib[cam]['camera_matrix'] = np.array(lens_calib[cam]['camera_matrix'], dtype=np.float32)
-            lens_calib[cam]['dist_coeffs'] = np.array(lens_calib[cam]['dist_coeffs'], dtype=np.float32)
-    print("Loaded lens calibration successfully.")
-except FileNotFoundError:
-    print("WARNING: lens_calib.json not found. Proceeding without lens undistortion.") # Graceful fallback if missing
-
-def undistort_point(c_x, c_y, cam_id):
-    """ Helper to undistort a single point using loaded camera matrix and dist coeffs. """
-    cam_key = "left_camera" if cam_id == 0 else "right_camera"
-    if cam_key not in lens_calib:
-        return c_x, c_y
-    
-    # Needs to be shape (1, 1, 2) for cv2.undistortPoints
-    pt = np.array([[[float(c_x), float(c_y)]]], dtype=np.float32)
-    mtx = lens_calib[cam_key]['camera_matrix']
-    dist = lens_calib[cam_key]['dist_coeffs']
-    
-    # Undistort the point, then re-project it using the same camera matrix so it matches the homography scale
-    undistorted_pt = cv2.undistortPoints(pt, mtx, dist, P=mtx)
-    return undistorted_pt[0][0][0], undistorted_pt[0][0][1]
 
 # --- KALMAN FILTER & BOUNCE DETECTION ---
 class BallTracker:
@@ -139,81 +76,46 @@ class BallTracker:
         self.found = False
         
         # Bounce logic
-        self.feet_history = []
+        self.y_history = []
         self.is_bouncing = False
         self.last_status = ""
         self.last_status_frames = 0
         self.last_bounce_pos = None
-        self.last_bounce_frame = -999
-        self.first_pos = None
-        self.last_pixel_pos = None
-        self.max_velocity_seen = 0.0
-        self.is_confirmed = False
 
     def predict(self):
         pred = self.kf.predict()
         return float(pred[0]), float(pred[1])
 
-    def update(self, x, y, feet_x, feet_y):
-        """
-        Updates the Kalman filter with new tracked coordinates and evaluates for bounces
-        using a court-plane gating approach. A bounce is confirmed if the detected position 
-        is mapped to the court plane and remains stable across a window of recent frames.
-        """
-        if self.first_pos is None:
-            self.first_pos = (x, y)
-        
-        # Calculate instantaneous velocity (pixels per frame)
-        if self.last_pixel_pos is not None:
-            vel = np.sqrt((x - self.last_pixel_pos[0])**2 + (y - self.last_pixel_pos[1])**2)
-            self.max_velocity_seen = max(self.max_velocity_seen, vel)
-            
-            if vel > 150:
-                self.is_confirmed = False
-                self.first_pos = (x, y)
-                self.max_velocity_seen = 0.0
-
-        self.last_pixel_pos = (x, y)
-        
-        # Confirmation check: Has the object actually MOVED from its starting spot?
-        # AND has it ever moved at a velocity high enough to be a ball?
-        displacement = np.sqrt((x - self.first_pos[0])**2 + (y - self.first_pos[1])**2)
-        if displacement > MIN_DISPLACEMENT and self.max_velocity_seen > MIN_VELOCITY:
-            self.is_confirmed = True
-
+    def update(self, x, y):
         self.kf.correct(np.array([[np.float32(x)], [np.float32(y)]]))
         self.found = True
         self.last_seen = 0
-        self.is_bouncing = False
         
-        # Keep track of the last 4 mapped positions
-        self.feet_history.append((feet_x, feet_y))
-        if len(self.feet_history) > 4:
-            self.feet_history.pop(0)
+        self.is_bouncing = False
+        self.y_history.append(y)
+        if len(self.y_history) > 5:
+            self.y_history.pop(0)
 
-        # Court-plane gating logic: wait for a full window
-        if len(self.feet_history) == 4:
-            xs = [pos[0] for pos in self.feet_history]
-            ys = [pos[1] for pos in self.feet_history]
+        # Detect a local maximum in the y-coordinate array (ball bouncing off the physical floor)
+        # Smoothing over 5 frames handles motion blur drift much better than strict dy calculations
+        if len(self.y_history) == 5:
+            y0, y1, y2, y3, y4 = self.y_history
             
-            x_spread = max(xs) - min(xs)
-            y_spread = max(ys) - min(ys)
-            
-            # If spread is small (< 1.0 ft on both axes), ball is stable on court plane -> BOUNCE
-            # Filter: Only allow bounce if the ball has actually been confirmed by motion
-            if x_spread < 1.0 and y_spread < 1.0 and self.is_confirmed:
-                self.is_bouncing = True
-                self.feet_history.clear() # Clear history to prep for next bounce
+            # Check if y2 is the highest point (bottom of the bounce on screen)
+            if y2 > y0 and y2 > y1 and y2 > y3 and y2 > y4:
+                # Ensure the drop and rise are significant, not just bounding box jitter
+                drop_dist = y2 - min(y0, y1)
+                rise_dist = y2 - max(y3, y4)  # Ensure it actually went back up
+                
+                # If it dropped at least 2 pixels and rose at least 2 pixels around the peak...
+                if drop_dist > 2.0 and rise_dist > 2.0:
+                    self.is_bouncing = True
 
     def miss(self):
         self.last_seen += 1
         if self.last_seen > 10: 
             self.found = False
-            self.feet_history.clear()
-            self.first_pos = None
-            self.last_pixel_pos = None
-            self.max_velocity_seen = 0.0
-            self.is_confirmed = False
+            self.y_history.clear()
 
 # One tracker per camera to avoid cross-camera position corruption
 trackers = {0: BallTracker(), 1: BallTracker()}
@@ -243,25 +145,14 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
             except StopIteration: break
             
-            # REMOVE AFTER TESTING
-            if frame_counter <= 300:
-                print(f"[DEBUG Frame {frame_counter}] raw detection - class_id: {obj_meta.class_id}, confidence: {obj_meta.confidence:.4f}")
-
             if obj_meta.class_id == 0 and obj_meta.confidence > CONFIDENCE_THRESHOLD:
                 # Determine camera from tiled X coordinate (0-960 = Left, 960-1920 = Right)
                 c_x = obj_meta.rect_params.left + (obj_meta.rect_params.width / 2)
-                c_y = obj_meta.rect_params.top + (obj_meta.rect_params.height / 2)
                 cam_id = 0 if c_x < 960 else 1
                 
-                # --- APPLY FILTERS ---
-                # Filter 1: Small Noise (Ignore tiny white dots)
-                if obj_meta.rect_params.width < MIN_BALL_SIZE or obj_meta.rect_params.height < MIN_BALL_SIZE:
-                    obj_meta.rect_params.border_width = 0
-                    obj_meta.text_params.display_text = ""
-                else:
-                    # Keep highest confidence detection per camera side
-                    if best_objs[cam_id] is None or obj_meta.confidence > best_objs[cam_id].confidence:
-                        best_objs[cam_id] = obj_meta
+                # Keep highest confidence detection per camera side
+                if best_objs[cam_id] is None or obj_meta.confidence > best_objs[cam_id].confidence:
+                    best_objs[cam_id] = obj_meta
             else:
                 # Hide non-ball YOLO detections
                 obj_meta.rect_params.border_width = 0
@@ -271,53 +162,25 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
             except StopIteration: break
         
         for cam_id, best_obj_meta in best_objs.items():
-            tracker = trackers[cam_id]
             if best_obj_meta is not None:
                 # PARALLAX FIX: Evaluate at the *bottom center* of the ball bounding box (contact point with ground)
                 c_x = best_obj_meta.rect_params.left + (best_obj_meta.rect_params.width / 2)
                 c_y = best_obj_meta.rect_params.top + best_obj_meta.rect_params.height
                 
-                # Compute court mapping FIRST so it can be fed to tracker logic
-                u_x, u_y = undistort_point(c_x, c_y, cam_id)
-                feet_x, feet_y = mapper.pixel_to_court(cam_id, (u_x, u_y))
-
-                tracker.update(c_x, c_y, feet_x, feet_y)
+                tracker = trackers[cam_id]
+                tracker.update(c_x, c_y)
                 total_detections += 1
                 
-                # Render logic: Only show UI if tracker is confirmed by motion
-                if tracker.is_confirmed:
-                    # Show Bounding Box
-                    best_obj_meta.rect_params.border_width = 3
-                    if cam_id == 0:
-                        best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
-                    else:
-                        best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
+                # Show Bounding Box
+                best_obj_meta.rect_params.border_width = 3
+                if cam_id == 0:
+                    best_obj_meta.rect_params.border_color.set(0.0, 1.0, 0.0, 1.0)
                 else:
-                    best_obj_meta.rect_params.border_width = 0
+                    best_obj_meta.rect_params.border_color.set(1.0, 1.0, 0.0, 1.0)
                     
                 # Log and calculate IN/OUT *ONLY* when the ball bounces
                 if tracker.is_bouncing:
-                    if not (-2.0 <= feet_x <= COURT_WIDTH_FT + 2.0):
-                        print(f"[SKIP] Bounce at ({feet_x:.1f}ft, {feet_y:.1f}ft) — outside court X bounds")
-                        continue
-
-                    # Guard 1 — homography validity zone
-                    if feet_y > 20.0:
-                        print(f"[SKIP] Bounce at {feet_y:.1f}ft — outside reliable homography zone")
-                        continue
-                        
-                    # Guard 2 — cross-camera temporal deduplication
-                    other_cam_id = 1 if cam_id == 0 else 0
-                    other_tracker = trackers[other_cam_id]
-                    
-                    if other_tracker.last_bounce_pos is not None:
-                        frames_since_other = frame_counter - other_tracker.last_bounce_frame
-                        if frames_since_other <= 8:
-                            dist = np.sqrt((feet_x - other_tracker.last_bounce_pos[0])**2 + (feet_y - other_tracker.last_bounce_pos[1])**2)
-                            if dist <= 2.0:
-                                print(f"[DEDUP] Suppressed duplicate bounce from cam {cam_id}")
-                                continue
-                                
+                    feet_x, feet_y = mapper.pixel_to_court(cam_id, (c_x, c_y))
                     is_in = (0 <= feet_x <= COURT_WIDTH_FT and 0 <= feet_y <= COURT_LENGTH_FT)
                     status_text = "BOUNCE IN" if is_in else "BOUNCE OUT"
                     
@@ -326,7 +189,6 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     tracker.last_status = status_text
                     tracker.last_status_frames = 30 # Display status for 30 frames
                     tracker.last_bounce_pos = (feet_x, feet_y)
-                    tracker.last_bounce_frame = frame_counter
                     
                 # Render Text over the box
                 if tracker.last_status_frames > 0:
@@ -338,13 +200,11 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
                     else:
                         best_obj_meta.text_params.text_bg_clr.set(0.8, 0.0, 0.0, 0.7) # Red BG
                     tracker.last_status_frames -= 1
-                elif tracker.is_confirmed:
+                else:
                     best_obj_meta.text_params.display_text = "Tracking..."
                     best_obj_meta.text_params.font_params.font_size = 8
                     best_obj_meta.text_params.set_bg_clr = 1
                     best_obj_meta.text_params.text_bg_clr.set(0.0, 0.0, 0.0, 0.5)
-                else:
-                    best_obj_meta.text_params.display_text = ""
                     
                 best_obj_meta.text_params.x_offset = int(best_obj_meta.rect_params.left)
                 best_obj_meta.text_params.y_offset = max(0, int(best_obj_meta.rect_params.top) - 20)
@@ -358,7 +218,7 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         # Draw Kalman-smoothed circle overlay for each active tracker
         for cam_id, tracker in trackers.items():
             smooth_x, smooth_y = tracker.predict()
-            if tracker.found and tracker.is_confirmed:
+            if tracker.found:
                 display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
                 display_meta.num_rects = 1
                 rect = display_meta.rect_params[0]
@@ -379,19 +239,18 @@ def osd_sink_pad_buffer_probe(pad, info, u_data):
         
         # Left (Green) and Right (Yellow)
         for cam, color in [("left_camera", (0.0, 1.0, 0.0, 1.0)), ("right_camera", (1.0, 1.0, 0.0, 1.0))]:
-            if cam in calib_data:
-                src = calib_data[cam]["src_pixels"]
-                # Connect the corners: TL(0) to TR(1), TR(1) to BR(3), BR(3) to BL(2), BL(2) to TL(0)
-                edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
-                for p1_idx, p2_idx in edges:
-                    lp = display_meta_lines.line_params[line_idx]
-                    lp.x1 = int(src[p1_idx][0])
-                    lp.y1 = int(src[p1_idx][1])
-                    lp.x2 = int(src[p2_idx][0])
-                    lp.y2 = int(src[p2_idx][1])
-                    lp.line_width = 3
-                    lp.line_color.set(*color)
-                    line_idx += 1
+            src = calib_data[cam]["src"]
+            # Connect the corners: TL(0) to TR(1), TR(1) to BR(3), BR(3) to BL(2), BL(2) to TL(0)
+            edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
+            for p1_idx, p2_idx in edges:
+                lp = display_meta_lines.line_params[line_idx]
+                lp.x1 = int(src[p1_idx][0])
+                lp.y1 = int(src[p1_idx][1])
+                lp.x2 = int(src[p2_idx][0])
+                lp.y2 = int(src[p2_idx][1])
+                lp.line_width = 3
+                lp.line_color.set(*color)
+                line_idx += 1
                 
         pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta_lines)
 
@@ -452,34 +311,6 @@ def bus_call(bus, message, loop):
         sys.stderr.write("Error: %s: %s\n" % (err, debug))
         loop.quit()
     return True
-
-def keyboard_listener(pipeline, loop):
-    """
-    Listens for single keypresses in the terminal to control the pipeline.
-    'p' = Pause, 'r' = Resume, 'q' = Quit (Graceful EOS)
-    """
-    print("\n--- KEYBOARD CONTROLS ---")
-    print(" [p] - Pause")
-    print(" [r] - Resume")
-    print(" [q] - Quit (Graceful)")
-    print("-------------------------\n")
-    
-    try:
-        tty.setcbreak(sys.stdin.fileno())
-        while True:
-            key = sys.stdin.read(1).lower()
-            if key == 'q':
-                print("\n'q' pressed. Sending EOS...")
-                pipeline.send_event(Gst.Event.new_eos())
-                break
-            elif key == 'p':
-                print("\n'p' pressed. Pausing...")
-                pipeline.set_state(Gst.State.PAUSED)
-            elif key == 'r':
-                print("\n'r' pressed. Resuming...")
-                pipeline.set_state(Gst.State.PLAYING)
-    except Exception:
-        pass # Errors in thread shouldn't crash main; restoration handled in main()
 
 # --- PIPELINE MAIN ---
 def main():
@@ -572,24 +403,14 @@ def main():
     bus.add_signal_watch()
     bus.connect("message", bus_call, loop)
 
-    kb_thread = threading.Thread(target=keyboard_listener, args=(pipeline, loop), daemon=True)
-    kb_thread.start()
-
-    # Save initial terminal settings for restoration in finally block
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-
     pipeline.set_state(Gst.State.PLAYING)
     print("LOGIC ENGINE ACTIVE: Monitoring Pickleball Boundaries (Dual Video, 20x44ft)...")
     try:
         loop.run()
     except Exception as e:
-        print(f"Loop error: {e}")
-    finally:
-        pipeline.set_state(Gst.State.NULL)
-        # CRITICAL: Always restore terminal settings
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        print("Pipeline stopped. Terminal settings restored.")
+        print(e)
+        pass
+    pipeline.set_state(Gst.State.NULL)
     
     print(f"--- SUMMARY ---")
     print(f"Total Frames Processed: {frame_counter}")
