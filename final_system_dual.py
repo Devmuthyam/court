@@ -37,14 +37,44 @@ mapper = HomographyMapper()
 # Note: In court coordinates (0 to 20ft wide, 0 to 44ft long)
 calib_data = {
     "left_camera": {
-        "src": [[74, 113], [576, 81], [337, 591], [885, 290]],
+        "src": [[
+                6,
+                325
+            ],
+            [
+                562,
+                299
+            ],
+            [
+                148,
+                641
+            ],
+            [
+                948,
+                393
+            ]],
         # Left camera looks toward the net.
         # TL = (0, 15) Kitchen Left, TR = (20, 15) Kitchen Right
         # BL = (0, 0) Baseline Left, BR = (20, 0) Baseline Right
         "dst": [[0, 15], [20, 15], [0, 0], [20, 0]]
     },
     "right_camera": {
-        "src": [[1384, 194], [1850, 307], [1062, 345], [1579, 718]],
+        "src": [[
+                1360,
+                366
+            ],
+            [
+                1914,
+                334
+            ],
+            [
+                969,
+                508
+            ],
+            [
+                1793,
+                679
+            ]],
         # Right camera looks from the Sideline across the court towards the net.
         # P0 (Top on image) = Far Sideline/Kitchen -> (20, 29)
         # P1 (Right on image) = Far Sideline/Baseline -> (20, 44)
