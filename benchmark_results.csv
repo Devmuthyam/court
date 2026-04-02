@@ -1,0 +1,5 @@
+Model,Precision,Avg_FPS,Avg_GPU_Load_%,Avg_Power_mW,Avg_Temp_C
+yolov8n,FP32,57.91,46.33,7016.0,52.2
+yolov8n,FP16,88.97,20.39,5174.0,53.0
+yolov11n,FP32,48.21,50.2,6151.0,55.8
+yolov11n,FP16,89.4,33.78,5506.0,55.1
