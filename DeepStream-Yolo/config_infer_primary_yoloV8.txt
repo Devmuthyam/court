@@ -2,8 +2,8 @@
 gpu-id=0
 net-scale-factor=0.0039215697906911373
 model-color-format=0
-onnx-file=best-2.onnx
-model-engine-file=model_b2_gpu0_fp16.engine
+onnx-file=bestv11.onnx
+model-engine-file=/home/chetan/Desktop/court/DeepStream-Yolo/model_b2_gpu0_fp16_bestv11.engine
 #int8-calib-file=calib.table
 #labelfile-path=labels.txt
 batch-size=2

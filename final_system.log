@@ -1,0 +1,13 @@
+nohup: ignoring input
+/home/chetan/Desktop/court/final_system_dual.py:322: DeprecationWarning: Gst.Element.get_request_pad is deprecated
+  sinkpad = streammux.get_request_pad(f"sink_{index}")
+Opening in BLOCKING MODE 
+Opening in BLOCKING MODE 
+Setting min object dimensions as 16x16 instead of 1x1 to support VIC compute mode.
+0:00:00.415858787 [32m17959[00m 0xaaaae1fc8b60 [33;01mWARN   [00m [00m             nvinfer gstnvinfer.cpp:681:gst_nvinfer_logger:<pgie>[00m NvDsInferContext[UID 1]: Warning from NvDsInferContextImpl::deserializeEngineAndBackend() <nvdsinfer_context_impl.cpp:2080> [UID = 1]: deserialize engine from file :/home/chetan/Desktop/court/DeepStream-Yolo/model_b2_gpu0_fp16_bestv11.engine failed
+0:00:00.415923076 [32m17959[00m 0xaaaae1fc8b60 [33;01mWARN   [00m [00m             nvinfer gstnvinfer.cpp:681:gst_nvinfer_logger:<pgie>[00m NvDsInferContext[UID 1]: Warning from NvDsInferContextImpl::generateBackendContext() <nvdsinfer_context_impl.cpp:2185> [UID = 1]: deserialize backend context from engine from file :/home/chetan/Desktop/court/DeepStream-Yolo/model_b2_gpu0_fp16_bestv11.engine failed, try rebuild
+0:00:00.415948228 [32m17959[00m 0xaaaae1fc8b60 [36mINFO   [00m [00m             nvinfer gstnvinfer.cpp:684:gst_nvinfer_logger:<pgie>[00m NvDsInferContext[UID 1]: Info from NvDsInferContextImpl::buildModel() <nvdsinfer_context_impl.cpp:2106> [UID = 1]: Trying to create engine from model files
+WARNING: Deserialize engine failed because file path: /home/chetan/Desktop/court/DeepStream-Yolo/model_b2_gpu0_fp16_bestv11.engine open error
+
+Building the TensorRT Engine
+
