@@ -20,7 +20,7 @@ from court.geometry import court_bounds, COURT_WIDTH_FT, COURT_LENGTH_FT
 LEFT_VIDEO_PATH = "/home/chetan/Desktop/court/left_cam_split.mp4"
 RIGHT_VIDEO_PATH = "/home/chetan/Desktop/court/right_cam_split.mp4"
 # --- CONFIGURATION ---
-CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yoloV8.txt"
+CONFIG_FILE = "DeepStream-Yolo/config_infer_primary_yolo11n_fp16.txt"
 CONFIDENCE_THRESHOLD = 0.25 
 
 # --- DIMENSIONS ---

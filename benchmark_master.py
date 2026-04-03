@@ -39,10 +39,8 @@ topk=300
 
 # Test Matrix
 tests = [
-    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp16", "mode": 2},
-    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp16", "mode": 2},
+    {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp32", "mode": 0},
+    {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp16", "mode": 2},
 ]
 
 def run_benchmark(test_config):
@@ -128,9 +126,11 @@ def main():
     results = []
     
     # Initialize CSV
-    with open(CSV_OUTPUT, 'w', newline='') as f:
+    file_exists = os.path.isfile(CSV_OUTPUT)
+    with open(CSV_OUTPUT, 'a', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=["Model", "Precision", "Engine", "Avg_FPS", "Avg_GPU_Load_%", "Avg_Power_mW", "Avg_Temp_C", "Avg_Conf", "Det_Rate_%", "Bounces", "Track_Drops", "Avg_TrackLife"])
-        writer.writeheader()
+        if not file_exists:
+            writer.writeheader()
 
         for t in tests:
             res = run_benchmark(t)

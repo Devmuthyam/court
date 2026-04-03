@@ -3,3 +3,5 @@ yolov8n,FP32,model_b2_gpu0_fp32_yolov8n.engine,59.76,43.49,7386.0,53.4,0.4463,67
 yolov8n,FP16,model_b2_gpu0_fp16_yolov8n.engine,105.86,15.63,4600.0,54.5,0.4464,67.46,53,122,103.3
 yolov11n,FP32,model_b2_gpu0_fp32_yolov11n.engine,56.84,42.31,6236.0,55.6,0.4626,99.68,227,0,14301.0
 yolov11n,FP16,model_b2_gpu0_fp16_yolov11n.engine,110.33,15.51,4738.0,55.0,0.4631,99.71,166,0,14301.0
+yolo11boundingboxes,FP32,model_b2_gpu0_fp32_yolo11boundingboxes.engine,34.51,68.64,7619.0,55.9,0.5704,4.66,5,67,21.7
+yolo11boundingboxes,FP16,model_b2_gpu0_fp16_yolo11boundingboxes.engine,62.54,61.0,6513.0,57.7,0.561,3.88,6,79,21.5
