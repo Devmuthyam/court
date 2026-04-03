@@ -7,11 +7,14 @@ Real-time pickleball ball detection and IN/OUT line-calling system powered by **
 ## 📋 Table of Contents
 1. [System Requirements](#1-system-requirements)
 2. [First-Time Setup on a New Jetson](#2-first-time-setup-on-a-new-jetson)
+> [!TIP]
+> **Performance Tip**: If you encounter high GPU load or engine rebuild issues, please refer to the [🚀 Jetson Optimization Guide](JETSON_OPTIMIZATION.md).
 3. [DeepStream Installation](#3-deepstream-installation)
 4. [Calibration Workflow](#4-calibration-workflow)
 5. [Running the Scripts](#5-running-the-scripts)
 6. [Repository Structure](#6-repository-structure)
 7. [Troubleshooting](#7-troubleshooting)
+8. [🚀 Jetson Optimization Guide](JETSON_OPTIMIZATION.md)
 
 ---
 
