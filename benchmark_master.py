@@ -6,7 +6,7 @@ from tegrastats_helper import TegrastatsMonitor
 
 # --- CONFIGURATIONS ---
 VIDEO_PATH = "/home/chetan/Desktop/court/left_cam_split.mp4"
-TEST_DURATION = 30 # seconds per test
+TEST_DURATION = 300 # seconds per test
 CSV_OUTPUT = "benchmark_results.csv"
 
 # Configuration Template
@@ -95,24 +95,33 @@ def run_benchmark(test_config):
     monitor.stop()
     stats = monitor.get_averages()
 
-    # 5. Parse FPS
-    fps = 0.0
+    # 5. Parse Metrics
+    metrics = {"FPS": 0.0, "AvgConf": 0.0, "DetRate%": 0.0, "Bounces": 0, "TrackDrops": 0, "AvgLife": 0.0}
     for line in output.split('\n'):
         if "BENCHMARK_RESULTS" in line:
             parts = line.split('|')
             for p in parts:
-                if p.startswith("FPS:"):
-                    fps = float(p.split(':')[1])
+                for k in metrics.keys():
+                    if p.startswith(k + ":"):
+                        metrics[k] = float(p.split(':')[1])
 
-    print(f"    Result: {fps:.2f} FPS | {stats['power']}mW | {stats['gpu_load']}% Load")
+    print(f"    Result: {metrics['FPS']:.2f} FPS | {stats['power']}mW | {stats['gpu_load']}% Load | Conf: {metrics['AvgConf']:.2f}")
+
+    engine_name = f"model_b2_gpu0_{precision}_{model_name}.engine"
 
     return {
         "Model": model_name,
         "Precision": precision.upper(),
-        "Avg_FPS": round(fps, 2),
+        "Engine": engine_name,
+        "Avg_FPS": round(metrics['FPS'], 2),
         "Avg_GPU_Load_%": stats['gpu_load'],
         "Avg_Power_mW": stats['power'],
-        "Avg_Temp_C": stats['temp']
+        "Avg_Temp_C": stats['temp'],
+        "Avg_Conf": round(metrics['AvgConf'], 4),
+        "Det_Rate_%": round(metrics['DetRate%'], 2),
+        "Bounces": int(metrics['Bounces']),
+        "Track_Drops": int(metrics['TrackDrops']),
+        "Avg_TrackLife": round(metrics['AvgLife'], 1)
     }
 
 def main():
@@ -120,7 +129,7 @@ def main():
     
     # Initialize CSV
     with open(CSV_OUTPUT, 'w', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=["Model", "Precision", "Avg_FPS", "Avg_GPU_Load_%", "Avg_Power_mW", "Avg_Temp_C"])
+        writer = csv.DictWriter(f, fieldnames=["Model", "Precision", "Engine", "Avg_FPS", "Avg_GPU_Load_%", "Avg_Power_mW", "Avg_Temp_C", "Avg_Conf", "Det_Rate_%", "Bounces", "Track_Drops", "Avg_TrackLife"])
         writer.writeheader()
 
         for t in tests:

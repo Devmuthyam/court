@@ -1,5 +1,5 @@
-Model,Precision,Avg_FPS,Avg_GPU_Load_%,Avg_Power_mW,Avg_Temp_C
-yolov8n,FP32,57.91,46.33,7016.0,52.2
-yolov8n,FP16,88.97,20.39,5174.0,53.0
-yolov11n,FP32,48.21,50.2,6151.0,55.8
-yolov11n,FP16,89.4,33.78,5506.0,55.1
+Model,Precision,Engine,Avg_FPS,Avg_GPU_Load_%,Avg_Power_mW,Avg_Temp_C,Avg_Conf,Det_Rate_%,Bounces,Track_Drops,Avg_TrackLife
+yolov8n,FP32,model_b2_gpu0_fp32_yolov8n.engine,59.76,43.49,7386.0,53.4,0.4463,67.6,74,125,101.0
+yolov8n,FP16,model_b2_gpu0_fp16_yolov8n.engine,105.86,15.63,4600.0,54.5,0.4464,67.46,53,122,103.3
+yolov11n,FP32,model_b2_gpu0_fp32_yolov11n.engine,56.84,42.31,6236.0,55.6,0.4626,99.68,227,0,14301.0
+yolov11n,FP16,model_b2_gpu0_fp16_yolov11n.engine,110.33,15.51,4738.0,55.0,0.4631,99.71,166,0,14301.0
