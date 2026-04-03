@@ -39,8 +39,14 @@ topk=300
 
 # Test Matrix
 tests = [
+    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp32", "mode": 0},
+    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp16", "mode": 2},
+    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp32", "mode": 0},
+    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp16", "mode": 2},
     {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp32", "mode": 0},
     {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp16", "mode": 2},
+    {"model": "yolo26n", "onnx": "bestyolo26.onnx", "precision": "fp32", "mode": 0},
+    {"model": "yolo26n", "onnx": "bestyolo26.onnx", "precision": "fp16", "mode": 2},
 ]
 
 def run_benchmark(test_config):
