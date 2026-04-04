@@ -13,6 +13,7 @@ CSV_OUTPUT = "benchmark_results.csv"
 CONFIG_TEMPLATE = """
 [property]
 gpu-id=0
+infer-dims=3;640;640
 net-scale-factor=0.0039215697906911373
 model-color-format=0
 onnx-file={onnx_file}

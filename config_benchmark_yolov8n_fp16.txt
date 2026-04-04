@@ -1,6 +1,7 @@
 
 [property]
 gpu-id=0
+infer-dims=3;640;640
 net-scale-factor=0.0039215697906911373
 model-color-format=0
 onnx-file=DeepStream-Yolo/best-2.onnx
