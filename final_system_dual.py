@@ -317,6 +317,9 @@ def make_source_pipeline(index, filepath, pipeline, streammux):
     parser.link(decoder)
     decoder.link(nvvidconv)
     nvvidconv.link(queue)
+    
+    # Increase surfaces to handle backpressure from slow software encoder
+    decoder.set_property("num-extra-surfaces", 24)
 
     # Link queue to streammux
     sinkpad = streammux.get_request_pad(f"sink_{index}")
@@ -359,6 +362,9 @@ def main():
     streammux.set_property('width', CAM_CROP_WIDTH)
     streammux.set_property('height', CAM_CROP_HEIGHT)
     streammux.set_property('batch-size', 2)
+    streammux.set_property('batched-push-timeout', 40000)
+    # Use Unified Memory to prevent CUDA illegal address errors during GPU-to-CPU transitions
+    streammux.set_property('nvbuf-memory-type', 4) 
     pipeline.add(streammux)
 
     # Build individual source pipelines for left and right
@@ -380,24 +386,43 @@ def main():
     if args.out:
         print(f"Running in RECORD mode - saving to {args.out}")
         
-        encoder = Gst.ElementFactory.make("nvjpegenc", "jpeg-encoder")
-        parser = Gst.ElementFactory.make("jpegparse", "jpeg-parser")
+        encoder = Gst.ElementFactory.make("x264enc", "h264-encoder")
+        # Optimization for Jetson Orin Nano (Software encoding since NVENC is missing)
+        encoder.set_property("bitrate", 20000) # 20Mbps for high quality (targets ~300MB/2min)
+        encoder.set_property("speed-preset", "superfast")
+        encoder.set_property("tune", "zerolatency")
+        
+        parser = Gst.ElementFactory.make("h264parse", "h264-parser")
         container = Gst.ElementFactory.make("qtmux", "muxer_out")
         sink = Gst.ElementFactory.make("filesink", "sink")
         sink.set_property("location", args.out)
+
+        # STABILIZATION: Add queue and explicit memory conversion for software encoding
+        queue_record = Gst.ElementFactory.make("queue", "queue_record")
+        queue_record.set_property("max-size-buffers", 60) # 2 seconds of buffer at 30fps
         
-        if not encoder or not parser or not container or not sink:
+        caps = Gst.Caps.from_string("video/x-raw, format=I420")
+        caps_filter = Gst.ElementFactory.make("capsfilter", "caps_filter")
+        caps_filter.set_property("caps", caps)
+        
+        # Use VIC hardware for memory transition and set memory type to Unified
+        nvvidconv_out.set_property("compute-hw", 1) 
+        nvvidconv_out.set_property("nvbuf-memory-type", 4)
+        
+        if not encoder or not parser or not container or not sink or not queue_record or not caps_filter:
             sys.stderr.write("Failed to create recording elements. Make sure plugins are installed.\n")
             sys.exit(1)
             
-        for el in [pgie, tiler, nvosd, nvvidconv_out, encoder, parser, container, sink]:
+        for el in [pgie, tiler, nvosd, nvvidconv_out, caps_filter, queue_record, encoder, parser, container, sink]:
             pipeline.add(el)
             
         streammux.link(pgie)
         pgie.link(tiler)
         tiler.link(nvosd)
         nvosd.link(nvvidconv_out)
-        nvvidconv_out.link(encoder)
+        nvvidconv_out.link(caps_filter) # Transition from NVMM to System Memory
+        caps_filter.link(queue_record)  # Buffer frames before the slow CPU encoder
+        queue_record.link(encoder)      # Ship to x264enc
         encoder.link(parser)
         parser.link(container)
         container.link(sink)
