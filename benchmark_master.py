@@ -13,7 +13,7 @@ CSV_OUTPUT = "benchmark_results.csv"
 CONFIG_TEMPLATE = """
 [property]
 gpu-id=0
-infer-dims=3;640;640
+infer-dims={infer_dims}
 net-scale-factor=0.0039215697906911373
 model-color-format=0
 onnx-file={onnx_file}
@@ -40,14 +40,8 @@ topk=300
 
 # Test Matrix
 tests = [
-    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolov8n", "onnx": "best-2.onnx", "precision": "fp16", "mode": 2},
-    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolov11n", "onnx": "bestv11.onnx", "precision": "fp16", "mode": 2},
-    {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolo11boundingboxes", "onnx": "bestboundingboxes.onnx", "precision": "fp16", "mode": 2},
-    {"model": "yolo26n", "onnx": "bestyolo26.onnx", "precision": "fp32", "mode": 0},
-    {"model": "yolo26n", "onnx": "bestyolo26.onnx", "precision": "fp16", "mode": 2},
+    {"model": "yolo11n960", "onnx": "yolo11n960.onnx", "precision": "fp32", "mode": 0, "imgsz": 960},
+    {"model": "yolo11n960", "onnx": "yolo11n960.onnx", "precision": "fp16", "mode": 2, "imgsz": 960},
 ]
 
 def run_benchmark(test_config):
@@ -60,13 +54,15 @@ def run_benchmark(test_config):
 
     # 1. Create Temp Config
     config_path = f"config_benchmark_{model_name}_{precision}.txt"
+    imgsz = test_config.get('imgsz', 640)
     with open(config_path, 'w') as f:
         f.write(CONFIG_TEMPLATE.format(
             onnx_file=f"DeepStream-Yolo/{onnx_filename}",
-            batch_size=2,
+            batch_size=1,
             precision_str=precision,
             model_name=model_name,
-            network_mode=mode
+            network_mode=mode,
+            infer_dims=f"3;{imgsz};{imgsz}"
         ))
 
     # 2. Start Hardware Monitoring
