@@ -1,3 +1,5 @@
+# Backward-compatibility shim — new code should import from src.benchmarking.hardware
+# This file is kept so benchmark_master.py and other scripts continue to work.
 import subprocess
 import time
 import re

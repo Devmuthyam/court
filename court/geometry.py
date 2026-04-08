@@ -1,8 +1,6 @@
-
-# Pickleball Dimensions in Feet
-COURT_WIDTH_FT = 20.0
-COURT_LENGTH_FT = 44.0
-
-# Simple bounds check function (optional helper)
-def court_bounds(x, y):
-    return (0 <= x <= COURT_WIDTH_FT) and (0 <= y <= COURT_LENGTH_FT)
+# Backward-compatibility shim.
+from src.geometry.bounds import (  # noqa: F401
+    COURT_LENGTH_FT,
+    COURT_WIDTH_FT,
+    court_bounds,
+)
