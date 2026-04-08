@@ -7,6 +7,7 @@ import signal
 import csv
 import subprocess
 import threading
+import queue
 from tegrastats_helper import TegrastatsMonitor
 
 gi.require_version('Gst', '1.0')
@@ -57,59 +58,104 @@ class BenchmarkStats:
 
 benchmark_stats = BenchmarkStats()
 
+# --- ASYNC TRACKING QUEUE ---
+# Probe pushes plain dicts here; worker thread does all math off the GStreamer bus.
+tracking_queue = queue.Queue(maxsize=120)
+
+def tracking_worker():
+    """Background thread: pops frame dicts and runs tracking math."""
+    while True:
+        frame_data = tracking_queue.get()
+        if frame_data is None:  # Sentinel — shut down
+            break
+        try:
+            benchmark_stats.update_detections(len(frame_data["detections"]))
+        finally:
+            tracking_queue.task_done()
+
+# Start the daemon worker once at module level so it is always alive.
+_worker_thread = threading.Thread(target=tracking_worker, daemon=True)
+_worker_thread.start()
+
 def capture_fps_probe(pad, info, source_id):
     benchmark_stats.update_capture(source_id)
     return Gst.PadProbeReturn.OK
 
 def inference_fps_probe(pad, info, u_data):
+    """Non-blocking GStreamer probe.
+
+    Extracts only primitive values from pyds metadata, packages them into a
+    plain Python dict, and pushes that dict onto the tracking queue.
+    Returns immediately so the GStreamer bus is never stalled.
+    """
     gst_buffer = info.get_buffer()
-    if not gst_buffer: return Gst.PadProbeReturn.OK
+    if not gst_buffer:
+        return Gst.PadProbeReturn.OK
 
     benchmark_stats.update_inference()
-    
-    # Count Detections and Draw Metrics on OSD
+
     batch_meta = pyds.gst_buffer_get_nvds_batch_meta(hash(gst_buffer))
     l_frame = batch_meta.frame_meta_list
     while l_frame is not None:
         try:
             frame_meta = pyds.NvDsFrameMeta.cast(l_frame.data)
-        except StopIteration: break
-        
+        except StopIteration:
+            break
+
+        source_id  = int(frame_meta.source_id)
+        frame_num  = int(frame_meta.frame_num)
+        cap_fps    = benchmark_stats.get_capture_fps(source_id)
+        track_fps  = benchmark_stats.get_tracking_fps()
+
+        # --- Extract detection primitives (NO pyds objects leave this scope) ---
+        detections = []
         l_obj = frame_meta.obj_meta_list
-        obj_count = 0
         while l_obj is not None:
             try:
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
-                obj_count += 1
-                # Confidence score is already in obj_meta, nvosd will draw it if labels are set
-            except StopIteration: break
-            try: l_obj = l_obj.next
-            except StopIteration: break
-        
-        benchmark_stats.update_detections(obj_count)
-        
-        # Add Overlay Text (Live Metrics)
+                detections.append({
+                    "class_id":   int(obj_meta.class_id),
+                    "confidence": float(obj_meta.confidence),
+                    "left":       float(obj_meta.rect_params.left),
+                    "top":        float(obj_meta.rect_params.top),
+                    "width":      float(obj_meta.rect_params.width),
+                    "height":     float(obj_meta.rect_params.height),
+                })
+            except StopIteration:
+                break
+            try:
+                l_obj = l_obj.next
+            except StopIteration:
+                break
+
+        # Push to worker (non-blocking; drop frame if queue is full to avoid back-pressure)
+        try:
+            tracking_queue.put_nowait({
+                "source_id":  source_id,
+                "frame_num":  frame_num,
+                "detections": detections,
+            })
+        except queue.Full:
+            pass
+
+        # --- OSD overlay (still safe: we're inside the probe, batch_meta is valid) ---
         display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
         display_meta.num_labels = 1
-        py_nvosd_text_params = display_meta.text_params[0]
-        
-        source_id = frame_meta.source_id
-        cap_fps = benchmark_stats.get_capture_fps(source_id)
-        track_fps = benchmark_stats.get_tracking_fps()
-        
-        py_nvosd_text_params.display_text = f"Cam {source_id} Cap: {cap_fps:.1f} FPS | Track: {track_fps:.1f} FPS"
-        py_nvosd_text_params.x_offset = 10
-        py_nvosd_text_params.y_offset = 12
-        py_nvosd_text_params.font_params.font_name = "Serif"
-        py_nvosd_text_params.font_params.font_size = 12
-        py_nvosd_text_params.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
-        py_nvosd_text_params.set_bg_clr = 1
-        py_nvosd_text_params.text_bg_clr.set(0.0, 0.0, 0.0, 1.0)
-        
+        txt = display_meta.text_params[0]
+        txt.display_text = f"Cam {source_id} Cap: {cap_fps:.1f} FPS | Track: {track_fps:.1f} FPS"
+        txt.x_offset = 10
+        txt.y_offset = 12
+        txt.font_params.font_name = "Serif"
+        txt.font_params.font_size = 12
+        txt.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
+        txt.set_bg_clr = 1
+        txt.text_bg_clr.set(0.0, 0.0, 0.0, 1.0)
         pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
-            
-        try: l_frame = l_frame.next
-        except StopIteration: break
+
+        try:
+            l_frame = l_frame.next
+        except StopIteration:
+            break
 
     return Gst.PadProbeReturn.OK
 
@@ -125,41 +171,56 @@ def bus_call(bus, message, loop):
     return True
 
 def make_v4l2_source(index, device, pipeline, streammux):
-    """Creates a live USB source pipeline with stable MMAP capture and hardware resize."""
+    """
+    Software-Decoded / Hardware-Cropped Pipeline.
+    Bypasses the strict NVIDIA hardware JPEG decoder to handle Arducam streams,
+    then uses hardware to crop and push to NVMM.
+    """
     source = Gst.ElementFactory.make("v4l2src", f"source-{index}")
     source.set_property("device", device)
-    source.set_property("io-mode", 2) # MMAP
+    source.set_property("io-mode", 2)
     source.set_property("do-timestamp", True)
     
-    # Native support for Arducam OV9281 (1280x800 YUY2)
-    caps = Gst.Caps.from_string("video/x-raw, width=1280, height=800, format=YUY2")
-    caps_filter = Gst.ElementFactory.make("capsfilter", f"caps-{index}")
-    caps_filter.set_property("caps", caps)
+    # 1. Demand MJPEG at 100 FPS
+    caps_in = Gst.Caps.from_string("image/jpeg, width=1280, height=800, framerate=100/1")
+    caps_filter_in = Gst.ElementFactory.make("capsfilter", f"caps-in-{index}")
+    caps_filter_in.set_property("caps", caps_in)
     
-    vidconv_cpu = Gst.ElementFactory.make("videoconvert", f"vidconv-cpu-{index}")
-    vidconv = Gst.ElementFactory.make("nvvideoconvert", f"vidconv-{index}")
+    # 2. Parse the JPEG stream
+    jpegparse = Gst.ElementFactory.make("jpegparse", f"jpegparse-{index}")
     
-    # Cap for memory promotion (CPU -> NVMM)
-    nvmm_caps = Gst.ElementFactory.make("capsfilter", f"nvmm-caps-{index}")
-    nvmm_caps.set_property("caps", Gst.Caps.from_string("video/x-raw(memory:NVMM), format=NV12, width=960, height=800"))
+    # 3. SOFTWARE JPEG Decoding (Highly forgiving, fixes the Arducam crash)
+    jpegdec = Gst.ElementFactory.make("jpegdec", f"jpegdec-{index}")
     
-    pipeline.add(source)
-    pipeline.add(caps_filter)
-    pipeline.add(vidconv_cpu)
-    pipeline.add(vidconv)
-    pipeline.add(nvmm_caps)
+    # 4. Hardware Crop to 960x800 and transfer to GPU memory
+    nvvidconv = Gst.ElementFactory.make("nvvideoconvert", f"vidconv-{index}")
+    nvvidconv.set_property("compute-hw", 1)
+    nvvidconv.set_property("src-crop", "160:0:960:800")
     
-    source.link(caps_filter)
-    caps_filter.link(vidconv_cpu)
-    vidconv_cpu.link(vidconv)
-    vidconv.link(nvmm_caps)
+    # 5. Output Caps for Streammux
+    caps_out = Gst.Caps.from_string("video/x-raw(memory:NVMM), format=NV12, width=960, height=800")
+    caps_filter_out = Gst.ElementFactory.make("capsfilter", f"nvmm-caps-{index}")
+    caps_filter_out.set_property("caps", caps_out)
     
+    # Add to pipeline
+    for el in [source, caps_filter_in, jpegparse, jpegdec, nvvidconv, caps_filter_out]:
+        pipeline.add(el)
+    
+    # Link elements sequentially
+    source.link(caps_filter_in)
+    caps_filter_in.link(jpegparse)
+    jpegparse.link(jpegdec)
+    jpegdec.link(nvvidconv)
+    nvvidconv.link(caps_filter_out)
+    
+    # Attach to Streammux
     sinkpad = streammux.get_request_pad(f"sink_{index}")
-    srcpad = nvmm_caps.get_static_pad("src")
-    # Attach capture probe pass index as source_id
+    srcpad = caps_filter_out.get_static_pad("src")
+    
+    # Attach capture probe to measure real FPS
     srcpad.add_probe(Gst.PadProbeType.BUFFER, capture_fps_probe, index)
     srcpad.link(sinkpad)
-
+    
 def main():
     global start_time, pipeline
     parser = argparse.ArgumentParser(description='Live Dual Camera Benchmark')
@@ -178,8 +239,8 @@ def main():
     streammux.set_property('width', 960)
     streammux.set_property('height', 800)
     streammux.set_property('batch-size', 2)
-    streammux.set_property('live-source', 1) # CRITICAL for live USB cameras
-    streammux.set_property('batched-push-timeout', 16666) # 1/60s for 60fps
+    streammux.set_property('live-source', 1)            # CRITICAL for live USB cameras
+    streammux.set_property('batched-push-timeout', 5000) # 5 ms — strict temporal sync
     streammux.set_property('nvbuf-memory-type', 4)
     pipeline.add(streammux)
 
